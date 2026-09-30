@@ -1,0 +1,19 @@
+#!/bin/bash
+# Rauchtest: Laeuft Apptainer auf HILBERT mit genau den Optionen, die die
+# ARES-Skripte nutzen (--contain, --writable-tmpfs, --bind)? Mit einem
+# winzigen Image, bevor das grosse ethos.sif gebaut wird.
+# Voraussetzung: /gpfs/project/$USER/containers/alpine.sif (auf dem Laptop gebaut)
+# Abschicken auf dem Login-Knoten:  qsub hpc/pbs/apptainer_smoke.pbs
+#PBS -N apptainer_smoke
+#PBS -l select=1:ncpus=1:mem=4gb
+#PBS -l walltime=00:10:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+P=/gpfs/project/$USER
+module load apptainer/1.2.5
+apptainer --version
+uname -r
+cat /proc/sys/user/max_user_namespaces 2>/dev/null
+apptainer exec --contain --writable-tmpfs --bind $P/data:/data \
+  $P/containers/alpine.sif sh -c 'cat /etc/os-release | head -2; ls /data; touch /tmp/x && echo "writable-tmpfs ok"'
+echo "exit code: $?"

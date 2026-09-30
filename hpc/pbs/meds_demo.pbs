@@ -13,8 +13,9 @@
 set -euo pipefail
 P=/gpfs/project/$USER
 echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
-# Falls der Testjob zeigt, dass Apptainer ein Modul braucht:
-# module load <name>
+# Apptainer liegt auf HILBERT nur als Modul vor (Testjob 30.09.2026).
+# Nicht 'module load singularity' wie in den ARES-Skripten: das lädt Singularity 3.5.2.
+module load apptainer/1.2.5
 apptainer exec --contain --writable-tmpfs \
   --bind $P/ethos-ares:/ethos --bind $P/data:/data \
   $P/containers/ethos.sif \
