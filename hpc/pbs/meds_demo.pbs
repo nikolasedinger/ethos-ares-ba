@@ -1,0 +1,22 @@
+#!/bin/bash
+# MEDS-ETL (MIMIC-IV + ED) auf dem Demo-Datensatz, reiner CPU-Job.
+# Voraussetzungen auf dem Cluster:
+#   /gpfs/project/$USER/ethos-ares            (per hpc/deploy.sh)
+#   /gpfs/project/$USER/containers/ethos.sif
+#   /gpfs/project/$USER/data/mimic-iv-demo-2.2/{hosp,icu,ed}
+# Abschicken auf dem Login-Knoten:  qsub hpc/pbs/meds_demo.pbs   (falls abgelehnt: -q short)
+#PBS -N meds_demo
+#PBS -l select=1:ncpus=4:mem=16gb
+#PBS -l walltime=01:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+P=/gpfs/project/$USER
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+# Falls der Testjob zeigt, dass Apptainer ein Modul braucht:
+# module load <name>
+apptainer exec --contain --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $P/data:/data \
+  $P/containers/ethos.sif \
+  bash -c "cd /ethos/scripts/meds && N_WORKERS=4 bash run_mimic.sh \
+           /data/mimic-iv-demo-2.2 /data/demo-premeds /data/demo-meds-ed ed"

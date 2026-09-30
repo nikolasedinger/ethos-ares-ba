@@ -230,3 +230,13 @@ cython_debug/
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
+
+# --- Bachelorarbeit: nie ins Repo ---
+*.sif
+*.log
+COMMIT
+torchinductor_cache/
+wandb/
+# PBS-Ausgabedateien (name.o12345 / name.e12345)
+*.o[0-9]*
+*.e[0-9]*

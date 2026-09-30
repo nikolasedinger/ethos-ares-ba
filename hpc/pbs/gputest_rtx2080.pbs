@@ -1,0 +1,15 @@
+#!/bin/bash
+# Trivialer Testjob: Account (-A), GPU, Treiber, Apptainer, Speicherorte.
+# Abschicken auf dem Login-Knoten:  qsub -q CUDA hpc/pbs/gputest_rtx2080.pbs
+#PBS -N gputest
+#PBS -l select=1:ncpus=2:mem=8gb:ngpus=1:accelerator_model=rtx2080
+#PBS -l walltime=00:10:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+hostname
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+nvidia-smi | head -5
+module avail 2>&1 | grep -i -E "apptainer|singularity"
+which apptainer singularity; apptainer --version 2>/dev/null
+nproc; free -g
+ls -ld /gpfs/project/$USER /gpfs/scratch/$USER
