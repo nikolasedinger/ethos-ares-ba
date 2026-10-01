@@ -1,0 +1,41 @@
+#!/bin/bash
+# Durchsatzmessung: ARES-Konfiguration auf 1 A100 mit den Demo-Tokens.
+# Die Datenmenge beeinflusst die Zeit pro Iteration nicht; gemessen werden
+# Sekunden pro Iteration und MFU (stehen in jeder Logzeile) sowie, ob
+# Batch 32 x 2048 in 40 GB passt. Kein Lauf, dessen Verlust etwas bedeutet.
+# gradient_accumulation_steps=16 ohne torchrun = gleiche Tokens pro Iteration wie ARES auf 8 GPUs.
+# Abschicken auf dem Login-Knoten:  qsub -q CUDA hpc/pbs/throughput_demo.pbs
+#PBS -N throughput_demo
+#PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:accelerator_model=a100
+#PBS -l walltime=00:45:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<nicht gesetzt>}"
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv
+mkdir -p $S/runs
+module load apptainer/1.2.5
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $P/data:/data --bind $S:/scratch \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+python -c "import torch; print(\"torch\", torch.__version__, \"cuda\", torch.version.cuda, \"sichtbare GPUs:\", torch.cuda.device_count())"
+ethos_train \
+  data_fp=/data/tokenized_datasets/mimic_ed_demo/train \
+  val_size=0.1 \
+  device=cuda \
+  batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout=0.3 \
+  lr=0.0006 min_lr=0.00001 warmup_iters=5000 lr_decay_iters=100000 \
+  gradient_accumulation_steps=16 \
+  max_iters=100 log_interval=5 eval_interval=50 \
+  wandb_log=false \
+  out_dir=/scratch/runs/throughput_demo
+'
+nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv

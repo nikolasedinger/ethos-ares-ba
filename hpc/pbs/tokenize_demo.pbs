@@ -1,0 +1,27 @@
+#!/bin/bash
+# Tokenisierung der MEDS-Ausgabe des Demo-Datensatzes (nach meds_demo.pbs). Reiner CPU-Job.
+# Ein einzelner Prozess mit dem Standard worker=1 (nur Worker 1 baut das Vokabular),
+# statt der parallelen Variante -m worker='range(0,7)' aus scripts/run_tokenization.sh.
+# Abschicken auf dem Login-Knoten:  qsub hpc/pbs/tokenize_demo.pbs
+#PBS -N tokenize_demo
+#PBS -l select=1:ncpus=4:mem=16gb
+#PBS -l walltime=01:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+P=/gpfs/project/$USER
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+module load apptainer/1.2.5
+apptainer exec --contain --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $P/data:/data \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+IN=/data/demo-meds-ed/data
+OUT=/data/tokenized_datasets/mimic_ed_demo
+ethos_tokenize input_dir=$IN/train output_dir=$OUT out_fn=train
+ethos_tokenize input_dir=$IN/test vocab=$OUT/train output_dir=$OUT out_fn=test
+ls -la $OUT $OUT/train | head -40
+'
