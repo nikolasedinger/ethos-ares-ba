@@ -3,7 +3,10 @@
 # Die Datenmenge beeinflusst die Zeit pro Iteration nicht; gemessen werden
 # Sekunden pro Iteration und MFU (stehen in jeder Logzeile) sowie, ob
 # Batch 32 x 2048 in 40 GB passt. Kein Lauf, dessen Verlust etwas bedeutet.
-# gradient_accumulation_steps=16 ohne torchrun = gleiche Tokens pro Iteration wie ARES auf 8 GPUs.
+# Start ueber torchrun mit einem Prozess, wie in scripts/run_training.sh: Ohne torchrun bricht
+# der Code bei der ersten Evaluation ab (metrics.py nutzt model.device, das nur der DDP-Wrapper hat;
+# Job 23376694 vom 01.10.2026). gradient_accumulation_steps=16 wird durch die Prozesszahl (1) geteilt,
+# also gleiche Tokens pro Iteration wie ARES auf 8 GPUs.
 # Abschicken auf dem Login-Knoten:  qsub -q CUDA hpc/pbs/throughput_demo.pbs
 #PBS -N throughput_demo
 #PBS -l select=1:ncpus=4:mem=32gb:ngpus=1:accelerator_model=a100
@@ -11,6 +14,7 @@
 #PBS -A MLMeD_IPA
 #PBS -j oe
 set -euo pipefail
+umask 077
 P=/gpfs/project/$USER
 S=/gpfs/scratch/$USER
 echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
@@ -27,10 +31,9 @@ export PATH=$HOME/.local/bin:$PATH
 export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
 cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
 python -c "import torch; print(\"torch\", torch.__version__, \"cuda\", torch.version.cuda, \"sichtbare GPUs:\", torch.cuda.device_count())"
-ethos_train \
+torchrun --no_python --standalone --nproc_per_node=1 ethos_train \
   data_fp=/data/tokenized_datasets/mimic_ed_demo/train \
   val_size=0.1 \
-  device=cuda \
   batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout=0.3 \
   lr=0.0006 min_lr=0.00001 warmup_iters=5000 lr_decay_iters=100000 \
   gradient_accumulation_steps=16 \
