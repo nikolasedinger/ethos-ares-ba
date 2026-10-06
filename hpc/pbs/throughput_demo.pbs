@@ -21,7 +21,17 @@ echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
 echo "Knoten: $(hostname)  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<nicht gesetzt>}"
 nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv
 mkdir -p $S/runs
+
+# GPU-Speicher und -Auslastung der zugeteilten GPU alle 10 s mitschreiben. Nach dem Lauf ist
+# der Speicher wieder frei, eine Abfrage am Ende wuerde nichts zeigen.
+GPULOG=$S/runs/throughput_demo_gpu_${PBS_JOBID:-manuell}.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 10 > "$GPULOG" &
+SMI=$!
+trap 'kill $SMI 2>/dev/null || true' EXIT
+
 module load apptainer/1.2.5
+RC=0
 apptainer exec --contain --nv --writable-tmpfs \
   --bind $P/ethos-ares:/ethos --bind $P/data:/data --bind $S:/scratch \
   $P/containers/ethos.sif \
@@ -29,16 +39,31 @@ apptainer exec --contain --nv --writable-tmpfs \
 set -e
 export PATH=$HOME/.local/bin:$PATH
 export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+# Mit --contain sind /tmp und $HOME im Container kleine tmpfs. Triton schreibt beim
+# Kompilieren Temp- und Cache-Dateien dorthin und lief voll (Job 23385337, Errno 28).
+export TMPDIR=/scratch/tmp/${PBS_JOBID:-manuell}
+export TRITON_CACHE_DIR=/scratch/triton_cache
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+echo "Im Container: /tmp und TMPDIR"; df -h /tmp $TMPDIR | sed 1d
+echo "C-Compiler: $(command -v cc gcc 2>/dev/null | tr "\n" " ")"
 cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
 python -c "import torch; print(\"torch\", torch.__version__, \"cuda\", torch.version.cuda, \"sichtbare GPUs:\", torch.cuda.device_count())"
-torchrun --no_python --standalone --nproc_per_node=1 ethos_train \
-  data_fp=/data/tokenized_datasets/mimic_ed_demo/train \
-  val_size=0.1 \
+ARGS="data_fp=/data/tokenized_datasets/mimic_ed_demo/train val_size=0.1 \
   batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout=0.3 \
   lr=0.0006 min_lr=0.00001 warmup_iters=5000 lr_decay_iters=100000 \
-  gradient_accumulation_steps=16 \
-  max_iters=100 log_interval=5 eval_interval=50 \
-  wandb_log=false \
-  out_dir=/scratch/runs/throughput_demo
-'
-nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv
+  gradient_accumulation_steps=16 max_iters=100 log_interval=5 eval_interval=50 \
+  wandb_log=false out_dir=/scratch/runs/throughput_demo"
+run() { torchrun --no_python --standalone --nproc_per_node=1 ethos_train $ARGS "$@"; }
+# Zuerst wie ARES mit torch.compile. Scheitert das Kompilieren erneut, liefert ein zweiter
+# Versuch ohne Kompilieren wenigstens Messwerte (langsamer, als Untergrenze zu lesen).
+run || {
+  echo "=== Lauf mit torch.compile fehlgeschlagen, zweiter Versuch mit no_compile=true ==="
+  run no_compile=true
+}
+' || RC=$?
+
+kill $SMI 2>/dev/null || true
+awk -F', ' '{ if ($2+0 > m) m = $2+0; u += $3; n++ }
+  END { if (n) printf "GPU-Speicher max: %d MiB, mittlere Auslastung: %.0f %% (%d Messpunkte, inkl. Kompilieren)\n", m, u/n, n }' "$GPULOG" || true
+exit $RC
