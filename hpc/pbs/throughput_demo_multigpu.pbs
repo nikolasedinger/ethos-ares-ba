@@ -1,0 +1,74 @@
+#!/bin/bash
+# Durchsatzmessung mit mehreren GPUs: ARES-Konfiguration auf den Demo-Tokens, gestartet wie in
+# scripts/run_training.sh ueber torchrun mit einem Prozess pro GPU. Gemessen wird die Zeit pro
+# Iteration und damit die Skalierung gegenueber 1 GPU (Job 23490557 vom 07.10.2026: 2,28 s pro
+# Iteration, MFU 55 %, 14,1 GB). gradient_accumulation_steps=16 wird durch die Prozesszahl geteilt,
+# die Tokens pro Iteration (1.048.576) bleiben gleich; zulaessig sind 1, 2, 4, 8 oder 16 GPUs.
+# Die im Log gemeldete MFU bezieht sich auf einen Prozess (eine GPU), "Tokens per iteration per
+# worker" ebenfalls. Kein Lauf, dessen Verlust etwas bedeutet.
+# Die GPU-Zahl steht nur in der select-Zeile; das Skript liest sie im Container aus.
+# Abschicken auf dem Login-Knoten:
+#   4 GPUs:  qsub -q CUDA hpc/pbs/throughput_demo_multigpu.pbs
+#   8 GPUs:  qsub -q CUDA -l select=1:ncpus=32:mem=128gb:ngpus=8:accelerator_model=a100 hpc/pbs/throughput_demo_multigpu.pbs
+#PBS -N throughput_multi
+#PBS -l select=1:ncpus=16:mem=64gb:ngpus=4:accelerator_model=a100
+#PBS -l walltime=00:30:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<nicht gesetzt>}"
+nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv
+mkdir -p $S/runs
+
+# GPU-Speicher und -Auslastung der zugeteilten GPUs alle 10 s mitschreiben (eine Zeile pro GPU).
+GPULOG=$S/runs/throughput_multi_gpu_${PBS_JOBID:-manuell}.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 10 > "$GPULOG" &
+SMI=$!
+trap 'kill $SMI 2>/dev/null || true' EXIT
+
+module load apptainer/1.2.5
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $P/data:/data --bind $S:/scratch \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+# Mit --contain sind /tmp und $HOME im Container kleine tmpfs (64 MB); Triton braucht mehr.
+export TMPDIR=/scratch/tmp/${PBS_JOBID:-manuell}
+export TRITON_CACHE_DIR=/scratch/triton_cache
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+# 4 Kerne pro GPU angefordert; ohne Begrenzung startet jeder Prozess Threads fuer alle Kerne.
+export OMP_NUM_THREADS=4
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
+echo "torch $(python -c "import torch; print(torch.__version__)"), sichtbare GPUs: $NGPU"
+case "$NGPU" in
+  1|2|4|8|16) ;;
+  *) echo "Abbruch: $NGPU GPUs sichtbar, 16 Akkumulationsschritte sind dadurch nicht teilbar."; exit 1 ;;
+esac
+ARGS="data_fp=/data/tokenized_datasets/mimic_ed_demo/train val_size=0.1 \
+  batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout=0.3 \
+  lr=0.0006 min_lr=0.00001 warmup_iters=5000 lr_decay_iters=100000 \
+  gradient_accumulation_steps=16 max_iters=300 log_interval=10 eval_interval=150 \
+  wandb_log=false out_dir=/scratch/runs/throughput_demo_${NGPU}gpu"
+run() { torchrun --no_python --standalone --nproc_per_node=$NGPU ethos_train $ARGS "$@"; }
+# Zuerst wie ARES mit torch.compile; scheitert das, liefert ein zweiter Versuch ohne
+# Kompilieren wenigstens Messwerte (langsamer, als Untergrenze zu lesen).
+run || {
+  echo "=== Lauf mit torch.compile fehlgeschlagen, zweiter Versuch mit no_compile=true ==="
+  run no_compile=true
+}
+' || RC=$?
+
+kill $SMI 2>/dev/null || true
+awk -F', ' '{ if ($2+0 > m) m = $2+0; u += $3; n++ }
+  END { if (n) printf "GPU-Speicher max ueber alle GPUs: %d MiB, mittlere Auslastung: %.0f %% (%d Messpunkte, inkl. Kompilieren)\n", m, u/n, n }' "$GPULOG" || true
+exit $RC
