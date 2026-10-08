@@ -1,0 +1,130 @@
+#!/bin/bash
+# Tokenisierung der MEDS-Ausgabe (MIMIC-IV 2.2 + ED) mit ethos_tokenize, wie hpc/pbs/tokenize_demo.pbs
+# und scripts/run_tokenization.sh, aber vollstaendig in verschluesselten Containern. Reiner CPU-Job.
+#   Eingabe:  vault_raw (nur lesend), meds-2.2-ed/data/{train,test}
+#   Ausgabe:  vault_tok (schreibend), tokenized_datasets/mimic_ed/{train,test}
+# Ein Worker (Standard worker=1): ethos_tokenize nutzt dieselbe Sperrlogik wie MEDS_transforms
+# (rwlock_wrap), mit mehreren Workern droht dieselbe Wettlaufsituation wie im Probelauf 23520443.
+# Verwaiste Sperren eines abgebrochenen Laufs werden vorher geloescht, sonst wartet wait_for_workers
+# endlos. Beide Passwortdateien werden direkt nach dem Einhaengen geloescht (Einmal-Job).
+#
+# Probelauf mit den Demo-Daten (nur vault_test, ein Mount, Ein- und Ausgabe unter demo/):
+#   Passwortdatei test.pw anlegen, dann
+#   qsub -v DEMO=1 -l select=1:ncpus=4:mem=16gb -l walltime=01:00:00 hpc/pbs/tokenize_full.pbs
+# Voller Lauf: raw.pw UND tok.pw auf dem Login-Knoten anlegen, z. B.
+#   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_raw: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/raw.pw; unset PW ); echo
+#   ( umask 077; IFS= read -rs -p "Passwort vault_tok: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/tok.pw; unset PW ); echo
+# und abschicken (CPU-Job, ohne -q):  qsub hpc/pbs/tokenize_full.pbs
+# Ressourcen abgeleitet aus der MEDS-Extraktion (Job 23520575: 11:50 min, 58 GiB RSS, im Mittel
+# 1,8 von 16 Kernen genutzt): rund doppelter Speicher, halbe Kernzahl, ARES fordert 6 h mit 7 Workern an.
+# Bricht der Job wegen Speicher oder Zeit ab, mit mehr Ressourcen neu abschicken; fertige Teile
+# werden uebersprungen. Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N tokenize_full
+#PBS -l select=1:ncpus=8:mem=128gb
+#PBS -l walltime=08:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+PT=${NCPUS:-8}
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')  Demo: ${DEMO:-0}"
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+MRAW=/tmp/$USER/tokin_$JOBTAG
+MTOK=/tmp/$USER/tokout_$JOBTAG
+PIDS=""
+PASSES=""
+cleanup() {
+  for f in $PASSES; do rm -f "$f"; done
+  cd /
+  for m in $MTOK $MRAW; do fusermount -u $m 2>/dev/null || true; done
+  for p in $PIDS; do wait $p 2>/dev/null || true; done
+  rmdir $MTOK $MRAW 2>/dev/null || true
+}
+trap cleanup EXIT
+# mount_vault <Container> <Mountpunkt> <Passwortdatei> [-ro]
+mount_vault() {
+  [ -f "$3" ] || { echo "Passwortdatei fehlt: $3"; exit 1; }
+  PASSES="$PASSES $3"
+  mkdir -p "$2"
+  gocryptfs -fg -q ${4:-} -passfile "$3" "$1" "$2" &
+  local pid=$!; PIDS="$PIDS $pid"
+  for i in $(seq 100); do
+    mountpoint -q "$2" && break
+    kill -0 $pid 2>/dev/null || break
+    sleep 0.2
+  done
+  mountpoint -q "$2" || { echo "Mount von $(basename $1) fehlgeschlagen (falsches Passwort? Ausgabe von gocryptfs oben)"; exit 1; }
+  echo "Eingehaengt: $(basename $1) ${4:-(schreibend)}"
+}
+
+if [ "${DEMO:-0}" = 1 ]; then
+  mount_vault $P/vault_test $MTOK $S/.vault/test.pw
+  IN=$MTOK/demo/meds-2.2-ed/data
+  W=$MTOK/demo
+  BIND="--bind $MTOK:/tok"
+  INC=/tok/demo/meds-2.2-ed/data
+  OUTC=/tok/demo/tokenized_datasets
+else
+  mount_vault $P/vault_raw $MRAW $S/.vault/raw.pw -ro
+  mount_vault $P/vault_tok $MTOK $S/.vault/tok.pw
+  IN=$MRAW/meds-2.2-ed/data
+  W=$MTOK
+  BIND="--bind $MRAW:/meds --bind $MTOK:/tok"
+  INC=/meds/meds-2.2-ed/data
+  OUTC=/tok/tokenized_datasets
+fi
+for f in $PASSES; do rm -f "$f"; done
+echo "Passwortdateien geloescht: $(for f in $PASSES; do [ -e $f ] && echo NEIN || echo ja; done | tr '\n' ' ')"
+
+for s in train test; do
+  echo "MEDS-Eingabe $s: $( (find $IN/$s -name '*.parquet' 2>/dev/null || true) | wc -l) Parquet-Dateien"
+done
+[ -d $IN/train ] && [ -d $IN/test ] || { echo "MEDS-Ausgabe fehlt im Container"; exit 1; }
+OUT=$W/tokenized_datasets
+if [ "${DEMO:-0}" = 1 ]; then rm -rf $OUT; echo "Demo: fruehere Tokenisierung entfernt"; fi
+STALE=$( (find $OUT -path '*_cache/locks/*.json' 2>/dev/null || true) | wc -l)
+find $OUT -path '*_cache/locks/*.json' -delete 2>/dev/null || true
+echo "Verwaiste Sperrdateien entfernt: $STALE"
+mkdir -p $OUT $W/logs $W/tmp $W/hydra_outputs
+LOG=$W/logs/tokenize_full_$JOBTAG.log
+echo "Ausfuehrliches Log im Container: $([ "${DEMO:-0}" = 1 ] && echo demo/)logs/tokenize_full_$JOBTAG.log"
+
+RC=0
+apptainer exec --contain --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos $BIND \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TMPDIR='"$OUTC"'/../tmp POLARS_TEMP_DIR='"$OUTC"'/../tmp
+export POLARS_MAX_THREADS='"$PT"'
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+H='"$OUTC"'/../hydra_outputs
+ethos_tokenize input_dir='"$INC"'/train output_dir='"$OUTC"' out_fn=mimic_ed/train hydra.run.dir=$H/train
+ethos_tokenize input_dir='"$INC"'/test vocab='"$OUTC"'/mimic_ed/train output_dir='"$OUTC"' out_fn=mimic_ed/test hydra.run.dir=$H/test
+' > "$LOG" 2>&1 || RC=$?
+
+echo "Exit-Code Tokenisierung: $RC  Ende: $(date '+%F %T %Z')"
+echo "Fehlerhinweise (nur Anzahl): Traceback $(grep -c Traceback $LOG || true), Error executing job $(grep -c 'Error executing job' $LOG || true), Killed $(grep -c -i killed $LOG || true)"
+echo "Verbleibende Sperrdateien: $( (find $OUT -path '*_cache/locks/*.json' 2>/dev/null || true) | wc -l)"
+for s in train test; do
+  echo "Tokens $s: $( (find $OUT/mimic_ed/$s -maxdepth 1 -name '*.safetensors' 2>/dev/null || true) | wc -l) safetensors-Dateien, Vokabular: $( (ls $OUT/mimic_ed/$s/vocab_t*.csv 2>/dev/null || true) | xargs -r -n1 basename | tr '\n' ' ')"
+done
+echo "Groesse: $(du -sh $OUT 2>/dev/null | cut -f1)"
+# Nur Schluessel und Formen der Tensoren (Aggregate fuer den Abgleich mit ARES Tab. S6), keine Inhalte.
+apptainer exec --contain $BIND $P/containers/ethos.sif python3 -c '
+import sys, glob
+from safetensors import safe_open
+for s in ("train", "test"):
+    for fp in sorted(glob.glob(sys.argv[1] + "/mimic_ed/" + s + "/*.safetensors")):
+        with safe_open(fp, "pt") as f:
+            print(s, fp.rsplit("/", 1)[-1], {k: tuple(f.get_slice(k).get_shape()) for k in f.keys()})
+' "$OUTC" 2>&1 | head -40 || true
+rm -rf $W/tmp
+exit $RC
