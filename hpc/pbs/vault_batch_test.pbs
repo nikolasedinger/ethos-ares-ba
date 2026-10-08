@@ -15,6 +15,8 @@
 #PBS -l walltime=00:10:00
 #PBS -A MLMeD_IPA
 #PBS -j oe
+# Job-Arrays muessen auf HILBERT wiederanlaufbar sein ("cannot submit non-rerunable Array Job").
+#PBS -r y
 set -euo pipefail
 umask 077
 P=/gpfs/project/$USER

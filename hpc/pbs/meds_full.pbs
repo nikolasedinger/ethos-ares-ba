@@ -1,0 +1,99 @@
+#!/bin/bash
+# MEDS-ETL (MIMIC-IV 2.2 + ED 2.2) auf den vollen Daten, vollstaendig im verschluesselten Container
+# vault_raw. Ablauf wie hpc/pbs/meds_demo.pbs: scripts/meds/run_mimic.sh (pre-MEDS, dann
+# MEDS_transforms-runner). Reiner CPU-Job.
+#
+# Schutz der Daten (Betriebsregeln § 3.5, Entscheidung 08.10.2026):
+#  - gocryptfs laeuft mit -fg als Kindprozess des Jobs, der Mount endet mit dem Job, auch bei Abbruch.
+#  - Einmal-Job: Die Passwortdatei wird direkt nach dem Einhaengen geloescht (auch bei Fehlern).
+#  - Zwischendateien (TMPDIR, joblib, polars), Hydra-Ausgaben und das ausfuehrliche Log liegen im
+#    Container. In der .o-Datei auf Project stehen nur Status, Pfade und Zaehlungen.
+#  - vault_raw darf waehrenddessen nirgends sonst eingehaengt sein.
+#
+# Probelauf mit den Demo-Daten in vault_test (schreibt nach demo/ im Container), zuerst machen:
+#   Passwortdatei test.pw anlegen (wie unten, Name test.pw), dann
+#   qsub -v DEMO=1 -l select=1:ncpus=4:mem=16gb -l walltime=01:00:00 hpc/pbs/meds_full.pbs
+# Voller Lauf: Passwortdatei fuer vault_raw auf dem Login-Knoten anlegen
+#   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_raw: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/raw.pw; unset PW ); echo
+# und abschicken (CPU-Job, ohne -q):  qsub hpc/pbs/meds_full.pbs
+# Speicher und Laufzeit sind geschaetzt. Bricht der Job wegen Speicher ab, mit mehr Speicher neu
+# abschicken; pre-MEDS und die MEDS-Stufen ueberspringen bereits fertige Teile.
+# Nach dem Job auf dem Login-Knoten: qstat -xf <Job-ID> | grep resources_used
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N meds_full
+#PBS -l select=1:ncpus=8:mem=240gb
+#PBS -l walltime=24:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+NW=4   # MEDS-Worker; je Worker 2 polars-Threads (8 Kerne)
+if [ "${DEMO:-0}" = 1 ]; then
+  VAULT=$P/vault_test; PASS=$S/.vault/test.pw; SUB=demo
+else
+  VAULT=$P/vault_raw;  PASS=$S/.vault/raw.pw;  SUB=.
+fi
+MNT=/tmp/$USER/etl_$JOBTAG
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')  Container: $(basename $VAULT)  Unterordner: $SUB"
+[ -f "$PASS" ] || { echo "Passwortdatei fehlt: $PASS"; exit 1; }
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+mkdir -p $MNT
+gocryptfs -fg -q -passfile $PASS $VAULT $MNT &
+GC=$!
+trap 'rm -f $PASS; cd /; fusermount -u $MNT 2>/dev/null || true; wait $GC 2>/dev/null || true; rmdir $MNT 2>/dev/null || true' EXIT
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+rm -f $PASS
+mountpoint -q $MNT || { echo "Mount fehlgeschlagen (falsches Passwort? Ausgabe von gocryptfs oben)"; exit 1; }
+echo "Container eingehaengt (schreibend), Passwortdatei geloescht: $([ -e $PASS ] && echo NEIN || echo ja)"
+
+W=$MNT/$SUB
+if [ "${DEMO:-0}" = 1 ] && [ ! -d $W/mimic-iv-2.2 ]; then
+  mkdir -p $W/mimic-iv-2.2
+  cp -r $P/data/mimic-iv-demo-2.2/hosp $P/data/mimic-iv-demo-2.2/icu $P/data/mimic-iv-demo-2.2/ed $W/mimic-iv-2.2/
+  echo "Demo-Rohdaten in den Container kopiert"
+fi
+for d in hosp icu ed; do [ -d $W/mimic-iv-2.2/$d ] || { echo "Fehlt im Container: $SUB/mimic-iv-2.2/$d"; exit 1; }; done
+echo "Rohtabellen: $(find $W/mimic-iv-2.2 -name '*.csv.gz' | wc -l) Dateien"
+mkdir -p $W/logs $W/tmp $W/hydra_outputs
+LOG=$W/logs/meds_full_$JOBTAG.log
+echo "Ausfuehrliches Log im Container: $SUB/logs/meds_full_$JOBTAG.log"
+# Leeres Bind-Ziel, damit Hydra-Ausgaben im Container landen statt im Code-Ordner auf Project.
+mkdir -p $P/ethos-ares/scripts/meds/outputs
+
+RC=0
+apptainer exec --contain --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos \
+  --bind $W:/vault \
+  --bind $W/hydra_outputs:/ethos/scripts/meds/outputs \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export TZ=Europe/Berlin
+export TMPDIR=/vault/tmp JOBLIB_TEMP_FOLDER=/vault/tmp POLARS_TEMP_DIR=/vault/tmp
+export POLARS_MAX_THREADS=2 N_WORKERS='"$NW"'
+cd /ethos/scripts/meds
+bash run_mimic.sh /vault/mimic-iv-2.2 /vault/premeds-2.2 /vault/meds-2.2-ed ed
+' > "$LOG" 2>&1 || RC=$?
+
+echo "Exit-Code ETL: $RC  Ende: $(date '+%F %T %Z')"
+echo "Fehlerhinweise im Log (nur Anzahl): Traceback $(grep -c Traceback $LOG || true), Killed $(grep -c -i killed $LOG || true)"
+for s in train test; do
+  echo "MEDS $s: $(find $W/meds-2.2-ed/data/$s -name '*.parquet' 2>/dev/null | wc -l) Parquet-Dateien"
+done
+echo "Groessen: $(du -sh $W/premeds-2.2 $W/meds-2.2-ed 2>/dev/null | tr '\n\t' '  ' || true)"
+if [ "${DEMO:-0}" = 1 ]; then
+  for s in train test; do
+    echo "Vergleich Demo-Lauf vom 01.10. (unverschluesselt) $s: $(find $P/data/demo-meds-ed/data/$s -name '*.parquet' 2>/dev/null | wc -l) Parquet-Dateien"
+  done
+fi
+rm -rf $W/tmp
+exit $RC
