@@ -30,7 +30,11 @@ umask 077
 P=/gpfs/project/$USER
 S=/gpfs/scratch/$USER
 JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
-NW=4   # MEDS-Worker; je Worker 2 polars-Threads (8 Kerne)
+# Ein MEDS-Worker: MEDS_transforms 0.1.1 hat beim Sperren paralleler Worker eine Wettlaufsituation
+# (get_earliest_lock liest Sperrdateien, die ein anderer Worker gerade loescht -> FileNotFoundError;
+# Probelauf 23520443 am 08.10.2026). Parallelitaet stattdessen ueber polars-Threads.
+NW=${NW:-1}
+PT=${NCPUS:-8}
 if [ "${DEMO:-0}" = 1 ]; then
   VAULT=$P/vault_test; PASS=$S/.vault/test.pw; SUB=demo
 else
@@ -61,6 +65,12 @@ if [ "${DEMO:-0}" = 1 ] && [ ! -d $W/mimic-iv-2.2 ]; then
   cp -r $P/data/mimic-iv-demo-2.2/hosp $P/data/mimic-iv-demo-2.2/icu $P/data/mimic-iv-demo-2.2/ed $W/mimic-iv-2.2/
   echo "Demo-Rohdaten in den Container kopiert"
 fi
+if [ "${DEMO:-0}" = 1 ]; then rm -rf $W/premeds-2.2 $W/meds-2.2-ed; echo "Demo: fruehere Ausgaben entfernt"; fi
+# Verwaiste Sperrdateien eines abgebrochenen Laufs entfernen. Sonst haelt MEDS_transforms die Aufgabe
+# fuer "in Arbeit", ueberspringt sie und es fehlen still Daten. Sicher, weil nie zwei ETL-Jobs laufen.
+STALE=$( (find $W/meds-2.2-ed -path '*_cache/locks/*.json' 2>/dev/null || true) | wc -l)
+find $W/meds-2.2-ed -path '*_cache/locks/*.json' -delete 2>/dev/null || true
+echo "Verwaiste Sperrdateien entfernt: $STALE"
 for d in hosp icu ed; do [ -d $W/mimic-iv-2.2/$d ] || { echo "Fehlt im Container: $SUB/mimic-iv-2.2/$d"; exit 1; }; done
 echo "Rohtabellen: $(find $W/mimic-iv-2.2 -name '*.csv.gz' | wc -l) Dateien"
 mkdir -p $W/logs $W/tmp $W/hydra_outputs
@@ -79,13 +89,16 @@ apptainer exec --contain --writable-tmpfs \
 set -e
 export TZ=Europe/Berlin
 export TMPDIR=/vault/tmp JOBLIB_TEMP_FOLDER=/vault/tmp POLARS_TEMP_DIR=/vault/tmp
-export POLARS_MAX_THREADS=2 N_WORKERS='"$NW"'
+export POLARS_MAX_THREADS='"$PT"' N_WORKERS='"$NW"'
 cd /ethos/scripts/meds
 bash run_mimic.sh /vault/mimic-iv-2.2 /vault/premeds-2.2 /vault/meds-2.2-ed ed
 ' > "$LOG" 2>&1 || RC=$?
 
 echo "Exit-Code ETL: $RC  Ende: $(date '+%F %T %Z')"
-echo "Fehlerhinweise im Log (nur Anzahl): Traceback $(grep -c Traceback $LOG || true), Killed $(grep -c -i killed $LOG || true)"
+echo "Worker: $NW, polars-Threads: $PT"
+echo "Fehlgeschlagene Teilaufgaben: $(grep -c 'Error executing job' $LOG || true), Killed: $(grep -c -i killed $LOG || true)"
+grep 'Error executing job' $LOG | head -5 || true   # nur Stufe und Worker-Nummer, keine Daten
+echo "Verbleibende Sperrdateien: $(find $W/meds-2.2-ed -path '*_cache/locks/*.json' 2>/dev/null | wc -l)"
 for s in train test; do
   echo "MEDS $s: $(find $W/meds-2.2-ed/data/$s -name '*.parquet' 2>/dev/null | wc -l) Parquet-Dateien"
 done
