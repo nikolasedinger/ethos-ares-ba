@@ -1,0 +1,52 @@
+#!/bin/bash
+# Test: verschluesselten Container in einem Batch-Job ohne Eingabe oeffnen (Passwortdatei auf
+# Scratch), nur lesend, mehrere Jobs gleichzeitig. Nutzt vault_test (nur Demo-Tokens, unkritisch).
+# gocryptfs laeuft mit -fg als Kindprozess des Jobs: Endet oder stirbt der Job, endet auch der Mount.
+# Im Standardmodus loest sich gocryptfs vom Job und der entschluesselte Mount wuerde einen
+# abgebrochenen Job ueberleben (Sandbox-Test 08.10.2026).
+# Vorher auf dem Login-Knoten die Passwortdatei anlegen:
+#   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_test: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/test.pw; unset PW ); echo
+# Abschicken auf dem Login-Knoten:  qsub -J 1-3 hpc/pbs/vault_batch_test.pbs
+# Abbruchtest (optional):           qsub -v KILLTEST=1 -l walltime=00:02:00 hpc/pbs/vault_batch_test.pbs
+# Danach: rm /gpfs/scratch/$USER/.vault/test.pw
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N vault_test
+#PBS -l select=1:ncpus=1:mem=2gb
+#PBS -l walltime=00:10:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+PASS=/gpfs/scratch/$USER/.vault/test.pw
+VAULT=$P/vault_test
+MNT=/tmp/$USER/vt_${PBS_JOBID//[^A-Za-z0-9]/_}
+echo "Knoten: $(hostname)  Job: ${PBS_JOBID:-manuell}"
+echo "Passwortdatei: $(stat -c '%A %U' $PASS)  Verzeichnis: $(stat -c '%A' $(dirname $PASS))"
+for d in /gpfs/scratch /gpfs/project /home; do
+  echo "Snapshots unter $d: $(ls -d $d/.snapshots $d/.snapshot 2>/dev/null | tr '\n' ' ' || true)"
+done
+
+module load gocryptfs/1.7.1
+mkdir -p $MNT
+gocryptfs -fg -q -ro -sharedstorage -passfile $PASS $VAULT $MNT &
+GC=$!
+trap 'fusermount -u $MNT 2>/dev/null || true; wait $GC 2>/dev/null || true; rmdir $MNT 2>/dev/null || true' EXIT
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || { echo "gocryptfs hat sich beendet, Mount fehlgeschlagen"; exit 1; }
+  sleep 0.2
+done
+mountpoint -q $MNT || { echo "Mount nach 20 s nicht bereit"; exit 1; }
+echo "Mount bereit nach $i Versuchen"
+echo "Prozess: $(ps -o args= -p $GC)"
+find $MNT -type f | head -5 || true
+find $MNT -type f -name "*.safetensors" -exec sha256sum {} \;
+echo "Original (unverschluesselte Demo-Tokens):"
+sha256sum $P/data/tokenized_datasets/mimic_ed_demo/train/*.safetensors 2>/dev/null || echo "  nicht gefunden"
+if touch $MNT/schreibtest 2>/dev/null; then echo "FEHLER: Schreiben moeglich"; else echo "Schreiben abgelehnt (richtig, nur lesend)"; fi
+
+if [ "${KILLTEST:-0}" = 1 ]; then
+  echo "Abbruchtest: warte auf das Walltime-Ende. Danach auf $(hostname) pruefen, dass kein Mount uebrig ist."
+  sleep 600
+fi
