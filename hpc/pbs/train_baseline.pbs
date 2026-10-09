@@ -1,0 +1,111 @@
+#!/bin/bash
+# Baseline fuer FF1: ARES-Training mit der Code-Konfiguration aus scripts/run_training.sh (Commit-Stand
+# siehe COMMIT), auf 4 A100 statt 8. gradient_accumulation_steps=16 wird durch die GPU-Zahl geteilt,
+# Tokens pro Iteration (1.048.576) und alle Hyperparameter bleiben wie bei ARES. Einzige Abweichungen
+# vom ARES-Skript: wandb aus, Pfade, Hydra-Ausgaben nach Scratch.
+# Gemessen (Jobs 23490557, 23509454): 0,58 s pro Iteration auf 4 GPUs -> 200k Iterationen ~32 h.
+#
+# Daten: vault_tok nur lesend, Passwortdatei tok.pw wird direkt nach dem Einhaengen geloescht.
+# Checkpoints (Modellgewichte, Optimierer, Vokabular, keine Patientendaten) unverschluesselt auf
+# Scratch unter runs/baseline_code. Scratch loescht nach 60 Tagen: finale Checkpoints spaeter nach
+# Project kopieren.
+#
+# Vorher auf dem Login-Knoten:
+#   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_tok: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/tok.pw; unset PW ); echo
+# Abschicken:            qsub hpc/pbs/train_baseline.pbs
+# Fortsetzen nach Abbruch (resume): neue tok.pw anlegen, dann  qsub -v RESUME=1 hpc/pbs/train_baseline.pbs
+#   Der ARES-Code speichert in recent_model.pt den aktuellen statt des besten Validierungsverlusts;
+#   nach einem Resume koennte best_model.pt durch ein schlechteres Modell ersetzt werden. Das Skript
+#   sichert best_model.pt deshalb vorher unter neuem Namen.
+# Waehrend der Job laeuft: vault_tok hoechstens zusaetzlich nur lesend einhaengen; src/ nicht deployen.
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N baseline_code
+#PBS -q CUDA
+#PBS -l select=1:ncpus=16:mem=160gb:ngpus=4:accelerator_model=a100
+#PBS -l walltime=48:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+RUN=$S/runs/baseline_code
+PASS=$S/.vault/tok.pw
+MNT=/tmp/$USER/train_$JOBTAG
+# Die Passwortdatei verschwindet bei jedem Jobende, auch bei einem Abbruch vor dem Einhaengen.
+trap 'rm -f $PASS' EXIT
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')  Resume: ${RESUME:-0}"
+echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-<nicht gesetzt>}"
+
+if [ "${RESUME:-0}" = 1 ]; then
+  [ -f $RUN/recent_model.pt ] || { echo "Kein recent_model.pt in $RUN, Resume nicht moeglich"; exit 1; }
+  if [ -f $RUN/best_model.pt ]; then
+    cp -p $RUN/best_model.pt $RUN/best_model.vor_resume_$JOBTAG.pt
+    echo "best_model.pt gesichert als best_model.vor_resume_$JOBTAG.pt"
+  fi
+else
+  if [ -e $RUN/recent_model.pt ]; then
+    echo "Abbruch: $RUN enthaelt schon einen Lauf. Fortsetzen mit -v RESUME=1 oder Ordner umbenennen."; exit 1
+  fi
+fi
+mkdir -p $RUN
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+[ -f "$PASS" ] || { echo "Passwortdatei fehlt: $PASS"; exit 1; }
+mkdir -p $MNT
+gocryptfs -fg -q -ro -passfile $PASS $P/vault_tok $MNT &
+GC=$!
+SMI=""
+trap 'rm -f $PASS; [ -n "$SMI" ] && kill $SMI 2>/dev/null; cd /; fusermount -u $MNT 2>/dev/null || true; wait $GC 2>/dev/null || true; rmdir $MNT 2>/dev/null || true' EXIT
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+rm -f $PASS
+mountpoint -q $MNT || { echo "Mount von vault_tok fehlgeschlagen (falsches Passwort? Ausgabe von gocryptfs oben)"; exit 1; }
+echo "vault_tok nur lesend eingehaengt, Passwortdatei geloescht: $([ -e $PASS ] && echo NEIN || echo ja)"
+echo "Trainingsdaten: $( (ls $MNT/tokenized_datasets/mimic_ed/train/*.safetensors 2>/dev/null || true) | wc -l) safetensors-Dateien"
+
+GPULOG=$RUN/gpu_$JOBTAG.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,index,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 60 > "$GPULOG" &
+SMI=$!
+
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $MNT:/tok --bind $S:/scratch \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+export TRITON_CACHE_DIR=/scratch/triton_cache
+export OMP_NUM_THREADS=4
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
+echo "torch $(python -c "import torch; print(torch.__version__)"), sichtbare GPUs: $NGPU"
+case "$NGPU" in 1|2|4|8|16) ;; *) echo "Abbruch: $NGPU GPUs, 16 Akkumulationsschritte nicht teilbar"; exit 1 ;; esac
+EXTRA=""; [ "'"${RESUME:-0}"'" = 1 ] && EXTRA="resume=true"
+ARGS="data_fp=/tok/tokenized_datasets/mimic_ed/train val_size=6 \
+  batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout=0.3 \
+  lr=0.0006 min_lr=0.00001 log_interval=10 eval_interval=1500 \
+  gradient_accumulation_steps=16 warmup_iters=5000 max_iters=200000 lr_decay_iters=100000 \
+  wandb_log=false out_dir=/scratch/runs/baseline_code \
+  hydra.run.dir=/scratch/runs/baseline_code/hydra_'"$JOBTAG"' $EXTRA"
+echo "Argumente: $ARGS" | tr -s " "
+torchrun --no_python --standalone --nproc_per_node=$NGPU ethos_train $ARGS
+' || RC=$?
+
+echo "Exit-Code Training: $RC  Ende: $(date '+%F %T %Z')"
+ls -la --time-style=full-iso $RUN/*.pt 2>/dev/null || true
+awk -F', ' '{ if ($3+0 > m) m = $3+0; u += $4; n++ }
+  END { if (n) printf "GPU-Speicher max: %d MiB, mittlere Auslastung: %.0f %% (%d Messpunkte)\n", m, u/n, n }' "$GPULOG" || true
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC
