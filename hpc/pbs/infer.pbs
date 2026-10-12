@@ -1,0 +1,175 @@
+#!/bin/bash
+# Inferenz (ethos_infer) fuer die Baseline, mehrere Aufgaben nacheinander in EINEM Job, damit vault_res
+# immer nur von einem Job beschrieben wird. Festlegungen: docs/festlegungen_ff1_ff2.md.
+#   Eingabe:  vault_tok nur lesend (tokenized_datasets/mimic_ed/test), Passwortdatei tok.pw
+#   Ausgabe:  vault_res schreibend (inference/<Aufgabe>/<Checkpoint>...), Passwortdatei res.pw
+#             (Ergebnisse pro Patient: patient_id, hadm_id, Zeitpunkte -> nur verschluesselt)
+# Parameter ueber -v:
+#   TASKS   Aufgaben, durch ":" getrennt (Standard hospital_mortality:icu_admission)
+#   CKPTS   recent und/oder best, durch ":" getrennt (Standard recent, siehe Festlegungen)
+#   SUBSET  Anteil oder Anzahl der Testfaelle (Standard 0.002 = Kostenmessung); FULL=1 fuer alle
+#   REP     Rollouts je Fall (Standard 100, wie im Paper)
+#   CHUNK   Rollouts je Ergebnisdatei (Standard 1000, voll 50000). ethos_infer schreibt erst, wenn
+#           CHUNK Ergebnisse beisammen sind (Code-Standard 128000); kleine Werte heissen, dass bei
+#           Walltime-Abbruch die bis dahin fertigen Faelle erhalten bleiben.
+# Kostenmessung:  qsub hpc/pbs/infer.pbs
+# Voller Lauf (Ressourcen und Walltime erst nach der Kostenmessung festlegen), z. B.
+#   qsub -v FULL=1 -l select=1:ncpus=16:mem=128gb:ngpus=4:accelerator_model=a100 -l walltime=72:00:00 hpc/pbs/infer.pbs
+#
+# Workaround ohne Code-Aenderung: run_inference.py liest model_checkpoint["wandb_path"].split(...),
+# sobald der Schluessel existiert; ohne wandb ist er None und der Aufruf stuerzt ab. Der Job legt
+# deshalb eine Kopie des Checkpoints ohne diesen Schluessel an (Gewichte unveraendert).
+# timeout=3600 statt 300: Mit 100 Rollouts je Fall kann ein einzelner Fall laenger als 5 min dauern.
+# Kosten: ARES generiert ohne KV-Cache, jeder Schritt rechnet alle Rollouts ueber den ganzen Kontext
+# (bis 2048 Tokens) neu. Grobe Schaetzung vorab 10-200 s je Fall, daher die Kostenmessung zuerst.
+# Vorher auf dem Login-Knoten tok.pw und res.pw anlegen, z. B.
+#   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_tok: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/tok.pw; unset PW ); echo
+#   ( umask 077; IFS= read -rs -p "Passwort vault_res: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/res.pw; unset PW ); echo
+# Beide Dateien werden nach dem Einhaengen geloescht, bei jedem Jobende.
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N infer
+#PBS -q CUDA
+#PBS -l select=1:ncpus=4:mem=64gb:ngpus=1:accelerator_model=a100
+#PBS -l walltime=12:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+TASKS=${TASKS:-hospital_mortality:icu_admission}
+CKPTS=${CKPTS:-recent}
+REP=${REP:-100}
+if [ "${FULL:-0}" = 1 ]; then SUBSET_ARG=""; LABEL=voll; CHUNK=${CHUNK:-50000}
+else SUBSET=${SUBSET:-0.002}; SUBSET_ARG="subset=$SUBSET"; LABEL=subset$SUBSET; CHUNK=${CHUNK:-1000}; fi
+PT=$S/.vault/tok.pw
+PR=$S/.vault/res.pw
+MT=/tmp/$USER/inftok_$JOBTAG
+MR=/tmp/$USER/infres_$JOBTAG
+LOCK=$P/.vault_res.lock
+CK=$S/runs/baseline_code/infer_ckpt
+PIDS=""
+LOCKED=0
+cleanup() {  # laeuft bei jedem Ende; set +e, damit ein Fehler hier nicht das Aushaengen verhindert
+  set +e
+  rm -f $PT $PR
+  [ -n "${SMI:-}" ] && kill $SMI 2>/dev/null
+  cd /
+  for m in $MR $MT; do fusermount -u $m 2>/dev/null || true; done
+  for p in $PIDS; do wait $p 2>/dev/null || true; done
+  rmdir $MR $MT 2>/dev/null || true
+  [ $LOCKED = 1 ] && rm -rf $LOCK
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
+echo "Aufgaben: $TASKS  Checkpoints: $CKPTS  Umfang: $LABEL  Rollouts: $REP  Chunk: $CHUNK"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+
+# Nur ein Job darf vault_res gleichzeitig beschreiben (mkdir ist atomar).
+if mkdir $LOCK 2>/dev/null; then
+  LOCKED=1; echo "$JOBTAG $(hostname) $(date '+%F %T')" > $LOCK/job
+else
+  echo "Abbruch: vault_res ist von einem anderen Job belegt: $(cat $LOCK/job 2>/dev/null)."
+  echo "Laeuft dieser Job nicht mehr (qstat), die Sperre mit 'rm -r $LOCK' entfernen."; exit 1
+fi
+
+mount_vault() {  # Container Mountpunkt Passwortdatei [-ro]
+  [ -f "$3" ] || { echo "Passwortdatei fehlt: $3"; exit 1; }
+  mkdir -p "$2"
+  gocryptfs -fg -q ${4:-} -passfile "$3" "$1" "$2" &
+  local pid=$!; PIDS="$PIDS $pid"
+  for i in $(seq 100); do
+    mountpoint -q "$2" && break
+    kill -0 $pid 2>/dev/null || break
+    sleep 0.2
+  done
+  mountpoint -q "$2" || { echo "Mount von $(basename $1) fehlgeschlagen (falsches Passwort?)"; exit 1; }
+  echo "Eingehaengt: $(basename $1) ${4:-(schreibend)}"
+}
+module load gocryptfs/1.7.1 apptainer/1.2.5
+mount_vault $P/vault_tok $MT $PT -ro
+mount_vault $P/vault_res $MR $PR
+rm -f $PT $PR
+echo "Passwortdateien geloescht: $([ -e $PT ] || [ -e $PR ] && echo NEIN || echo ja)"
+mkdir -p $MR/inference $MR/logs $MR/hydra_outputs $CK
+
+GPULOG=$S/runs/infer_gpu_$JOBTAG.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,index,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 30 > "$GPULOG" &
+SMI=$!
+
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $P/models:/models --bind $MT:/tok --bind $MR:/res --bind $S:/scratch \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+export TRITON_CACHE_DIR=/scratch/triton_cache
+export OMP_NUM_THREADS=4
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
+echo "sichtbare GPUs: $NGPU"
+FEHL=0
+for C in $(echo '"$CKPTS"' | tr ":" " "); do
+  SRC=/models/baseline_code/${C}_model.pt
+  DST=/scratch/runs/baseline_code/infer_ckpt/${C}_model_ohne_wandb.pt
+  [ -f $DST ] || python -c "
+import torch, sys, os
+ck = torch.load(sys.argv[1], map_location=\"cpu\", weights_only=False)
+print(\"Checkpoint\", sys.argv[1], \"Iteration\", ck.get(\"iter_num\"), \"val_loss\", float(ck.get(\"best_val_loss\")), \"wandb_path:\", ck.pop(\"wandb_path\", \"fehlt\"))
+torch.save(ck, sys.argv[2] + \".tmp\")
+os.replace(sys.argv[2] + \".tmp\", sys.argv[2])
+" $SRC $DST
+  for T in $(echo '"$TASKS"' | tr ":" " "); do
+    LOG=/res/logs/infer_${T}_${C}_'"$LABEL"'_'"$JOBTAG"'.log
+    ST=$(date +%s)
+    echo "=== $T mit $C, Start $(date "+%F %T")"
+    RCI=0
+    ethos_infer task=$T model_fp=$DST input_dir=/tok/tokenized_datasets/mimic_ed/test \
+      output_dir=/res/inference/$T/$C output_fn='"$JOBTAG"' '"$SUBSET_ARG"' \
+      rep_num='"$REP"' n_gpus=$NGPU timeout=3600 result_chunk_size='"$CHUNK"' hydra.run.dir=/res/hydra_outputs/'"$JOBTAG"'_${T}_$C \
+      > $LOG 2>&1 || RCI=$?
+    echo "Exit-Code $RCI, Dauer $(( $(date +%s) - ST )) s"
+    [ $RCI = 0 ] || FEHL=$((FEHL + 1))
+    grep -E "Number of samples|Full dataset size|Time limit|Results will be saved|Workers finished|timed out|Lunching only" $LOG | sed -E "s/.* - //" || true
+    echo "Tracebacks im Log: $(grep -c Traceback $LOG || true)"
+    python - "$T" "$C" "$(( $(date +%s) - ST ))" "$LOG" <<PYEOF || true
+import sys, glob, re, polars as pl
+t, c, sec = sys.argv[1], sys.argv[2], int(sys.argv[3])
+m = re.search(r"Number of samples: ([0-9,]+)", open(sys.argv[4]).read())
+soll = int(m.group(1).replace(",", "")) * '"$REP"' if m else None
+fps = glob.glob(f"/res/inference/{t}/{c}*/'"$JOBTAG"'/*.parquet")
+if not fps:
+    print("keine Ergebnisdateien"); sys.exit()
+# Dateinamen wie samples_[0-128000).parquet: als Dateiobjekt oeffnen, sonst liest polars "[" als Glob
+df = pl.concat([pl.read_parquet(open(f, "rb"), columns=["stop_reason", "token_dist", "data_idx"]) for f in fps])
+n, k = df.height, df["data_idx"].n_unique()
+tok = int(df["token_dist"].sum())
+td = df["token_dist"]
+mean, med, p90, mx = td.mean(), td.quantile(0.5), td.quantile(0.9), td.max()
+print(f"Rollouts: {n:,} von {soll if soll else chr(63)}, Faelle: {k:,}, Rollouts je Fall: {n / max(k, 1):.1f}")
+if soll and n < soll:
+    print("UNVOLLSTAENDIG: weniger Rollouts als erwartet (Timeout oder Abbruch), nicht auswerten.")
+print("Abbruchgruende:", dict(df["stop_reason"].value_counts().iter_rows()))
+print(f"Generierte Tokens je Rollout: Mittel {mean:.0f}, Median {med:.0f}, 90 % {p90:.0f}, max {mx}")
+print(f"Generierte Tokens gesamt: {tok:,}, {tok / max(sec, 1):,.0f} Tokens/s, {sec / max(k, 1):.1f} s je Fall (inkl. Start)")
+PYEOF
+  done
+done
+[ $FEHL = 0 ] || { echo "$FEHL Inferenzlauf/-laeufe mit Fehler, Logs in /res/logs"; exit 1; }
+' || RC=$?
+
+kill $SMI 2>/dev/null || true
+echo "Exit-Code gesamt: $RC  Ende: $(date '+%F %T %Z')"
+awk -F', ' '{ if ($3+0 > m) m = $3+0; u += $4; n++ }
+  END { if (n) printf "GPU-Speicher max: %d MiB, mittlere Auslastung: %.0f %% (%d Messpunkte)\n", m, u/n, n }' "$GPULOG" || true
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC
