@@ -1,6 +1,6 @@
 # Vorab-Festlegungen für FF1 und FF2
 
-Festgelegt am 12.10.2026, **vor** jeder Inferenz auf dem Testset. Der Commit-Zeitstempel dieser Datei dient als Beleg.
+Festgelegt am 12.10.2026 (Budget und Verifikationslänge nach Auswertung der Baseline-Kurve am selben Tag ergänzt), **vor** jeder Inferenz auf dem Testset. Der Commit-Zeitstempel dieser Datei dient als Beleg.
 Stand der Daten: MEDS-Extraktion und Tokenisierung abgeschlossen (Kontrollzahlen stimmen mit ARES Tab. S6/S11 überein),
 Baseline-Training (Code-Konfiguration, 200k Iterationen) abgeschlossen, noch keine AUROC berechnet.
 
@@ -41,8 +41,9 @@ Inferenzkosten es zulassen. Welcher Checkpoint die Paper-Zahlen geliefert hat, i
 ## FF2: Suche
 
 **Verfahren:** Random Search mit ASHA (η = 3, 81 Konfigurationen, 4 Stufen B/27, B/9, B/3, B),
-Zielgröße Validierungsverlust (`val_size=6`). Budget B in Tokens, festgelegt nach der Validierungskurve
-der Baseline.
+Zielgröße Validierungsverlust (`val_size=6`). **Budget B = 3 × 10¹⁰ Tokens je Versuch** (≈ 28.600 Iterationen
+bei 2^20 Tokens je Schritt), festgelegt nach der Validierungskurve der Baseline: Minimum 0,8598 bei Iteration
+105.000 (≈ 1,1 × 10¹¹ Tokens), danach flach (Streuung ±0,0002); B entspricht knapp einem Drittel dieses Horizonts.
 
 **Suchparameter:**
 
@@ -63,11 +64,17 @@ Form der ARES-Konfiguration (2,5 % Aufwärmen, Cosinus bis 50 %, danach `min_lr`
 **Getrennt:** Kontextlänge 1024/2048/4096 mit der besten Konfiguration, Auswertung bei gleichen
 Zielpositionen oder klinisch.
 
+**Auswertung:** Unterschiede im Validierungsverlust werden nur oberhalb der aus den Seed-Wiederholungen
+geschätzten Streuung interpretiert (Evaluationsrauschen allein ≈ ±0,0002).
+
 **Rauschgrenze:** 3 Wiederholungen der Code-Konfiguration bei Budget B mit verschiedenen Seeds.
 Dafür ein kleiner Patch (Seed-Parameter für Torch und Sampler, Voreinstellung wie bisher); die
 Reproduktion (FF1) läuft auf unverändertem Code.
 
-**Verifikation:** 2 Konfigurationen in voller Länge (200k Iterationen).
+**Verifikation:** 2 Konfigurationen mit 100.000 Iterationen bei 2^20 Tokens je Schritt (≈ 1,05 × 10¹¹ Tokens),
+Aufwärmen und Abklingen wie bei ARES, aber mit Abklingen bis 100.000. Begründung: Die Baseline konvergiert mit
+dem Ende ihres Abklingens bei 100.000 Iterationen, die zweite Hälfte verbessert den Validierungsverlust nicht.
+Die Baseline für FF1 bleibt der unveränderte Lauf mit 200.000 Iterationen.
 
 **FF2 (c), „klinisch besser“:** Vergleich mit der Baseline auf denselben Testpatienten per gepaartem
 Bootstrap; besser, wenn das 95-%-KI der AUROC-Differenz 0 ausschließt.
