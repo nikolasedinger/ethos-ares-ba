@@ -12,9 +12,13 @@
 #   CHUNK   Rollouts je Ergebnisdatei (Standard 1000, voll 50000). ethos_infer schreibt erst, wenn
 #           CHUNK Ergebnisse beisammen sind (Code-Standard 128000); kleine Werte heissen, dass bei
 #           Walltime-Abbruch die bis dahin fertigen Faelle erhalten bleiben.
-# Kostenmessung:  qsub hpc/pbs/infer.pbs
-# Voller Lauf (Ressourcen und Walltime erst nach der Kostenmessung festlegen), z. B.
-#   qsub -v FULL=1 -l select=1:ncpus=16:mem=128gb:ngpus=4:accelerator_model=a100 -l walltime=72:00:00 hpc/pbs/infer.pbs
+# Kostenmessung:  qsub hpc/pbs/infer.pbs   (gelaufen als Job 23574946: HM 57 s, IA 33 s je Fall auf 1 GPU)
+# Reproduktion (Festlegung vom 13.10.: festes Viertel des Testsets), je Aufgabe ein Job mit 4 GPUs,
+# nacheinander, weil immer nur ein Job in vault_res schreibt:
+#   R=select=1:ncpus=8:mem=64gb:ngpus=4:accelerator_model=a100
+#   J1=$(qsub -N infer_hm -v TASKS=hospital_mortality,SUBSET=0.25,CHUNK=10000 -l $R -l walltime=72:00:00 hpc/pbs/infer.pbs)
+#   qsub -N infer_ia -W depend=afterany:$J1 -v TASKS=icu_admission,SUBSET=0.25,CHUNK=10000 -l $R -l walltime=40:00:00 hpc/pbs/infer.pbs
+# Der erste Job loescht die Passwortdateien beim Start; fuer den zweiten danach neu anlegen.
 #
 # Workaround ohne Code-Aenderung: run_inference.py liest model_checkpoint["wandb_path"].split(...),
 # sobald der Schluessel existiert; ohne wandb ist er None und der Aufruf stuerzt ab. Der Job legt
@@ -25,7 +29,9 @@
 # Vorher auf dem Login-Knoten tok.pw und res.pw anlegen, z. B.
 #   ( umask 077; mkdir -p /gpfs/scratch/$USER/.vault; IFS= read -rs -p "Passwort vault_tok: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/tok.pw; unset PW ); echo
 #   ( umask 077; IFS= read -rs -p "Passwort vault_res: " PW; printf '%s\n' "$PW" > /gpfs/scratch/$USER/.vault/res.pw; unset PW ); echo
-# Beide Dateien werden nach dem Einhaengen geloescht, bei jedem Jobende.
+# Beide Dateien werden direkt nach dem Einhaengen geloescht. Bricht der Job vorher ab, loescht er sie beim
+# Ende; nach erfolgreichem Einhaengen fasst er sie nicht mehr an (sonst wuerde er neu angelegte Dateien fuer
+# einen nachfolgenden Job loeschen).
 # Nie "set -x" in Skripten mit Passwortdatei verwenden.
 #PBS -N infer
 #PBS -q CUDA
@@ -51,9 +57,10 @@ LOCK=$P/.vault_res.lock
 CK=$S/runs/baseline_code/infer_ckpt
 PIDS=""
 LOCKED=0
+PWDEL=0
 cleanup() {  # laeuft bei jedem Ende; set +e, damit ein Fehler hier nicht das Aushaengen verhindert
   set +e
-  rm -f $PT $PR
+  [ $PWDEL = 1 ] || rm -f $PT $PR
   [ -n "${SMI:-}" ] && kill $SMI 2>/dev/null
   cd /
   for m in $MR $MT; do fusermount -u $m 2>/dev/null || true; done
@@ -91,7 +98,7 @@ mount_vault() {  # Container Mountpunkt Passwortdatei [-ro]
 module load gocryptfs/1.7.1 apptainer/1.2.5
 mount_vault $P/vault_tok $MT $PT -ro
 mount_vault $P/vault_res $MR $PR
-rm -f $PT $PR
+rm -f $PT $PR; PWDEL=1
 echo "Passwortdateien geloescht: $([ -e $PT ] || [ -e $PR ] && echo NEIN || echo ja)"
 mkdir -p $MR/inference $MR/logs $MR/hydra_outputs $CK
 

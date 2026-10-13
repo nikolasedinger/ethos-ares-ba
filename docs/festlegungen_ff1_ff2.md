@@ -32,7 +32,8 @@ Für jede Aufgabe wird zusätzlich das 95-%-KI der Differenz berichtet (eigenes 
 von ARES aus dessen KI zurückgerechnet).
 
 **Voraussetzungen:** Code-Konfiguration aus `scripts/run_training.sh`, N = 100 Rollouts je Patient,
-volles Testset. Jede Abweichung davon wird angegeben, und das Ergebnis wird entsprechend gekennzeichnet.
+volles Testset (am 13.10. geändert auf ein festes Viertel, siehe „Änderung vom 13.10.2026“ unten). Jede
+Abweichung davon wird angegeben, und das Ergebnis wird entsprechend gekennzeichnet.
 
 **Checkpoint:** Primär `recent_model.pt` (wie in `scripts/run_inference.sh`, letzter Checkpoint bei
 Iteration 199.500). Zweitauswertung mit `best_model.pt` (wie in den README-Beispielen), falls die
@@ -78,3 +79,33 @@ Die Baseline für FF1 bleibt der unveränderte Lauf mit 200.000 Iterationen.
 
 **FF2 (c), „klinisch besser“:** Vergleich mit der Baseline auf denselben Testpatienten per gepaartem
 Bootstrap; besser, wenn das 95-%-KI der AUROC-Differenz 0 ausschließt.
+
+## Änderung vom 13.10.2026: Umfang der Inferenz
+
+Beschlossen nach der Kostenmessung und **vor** jeder AUROC-Berechnung. Grund sind allein die gemessenen Kosten,
+kein Ergebnis.
+
+**Kostenmessung** (Job 23574946, 12.10., 1 × A100-80GB, `recent_model.pt`, N = 100, `subset=0.002` = 86 Fälle je
+Aufgabe): HM 57,0 s je Fall, IA 32,6 s je Fall. Hochgerechnet auf das volle Testset (je 42.977 Fälle) ≈ 680 GPU-h
+für HM und ≈ 390 GPU-h für IA, zusammen ≈ 1.070 GPU-h je Checkpoint, etwa das Achtfache des Baseline-Trainings.
+Die Hochrechnung ist wegen stark rechtsschiefer Rollout-Längen unsicher (grob ±30 %).
+
+**Neuer Umfang:** HM und IA werden auf einem festen Viertel des Testsets ausgewertet, über die Option `subset=0.25`
+von `ethos_infer` mit dem Standard-Seed 42 (≈ 10.744 Fälle je Aufgabe, ≈ 270 GPU-h). Der ARES-Code zieht die
+Teilmenge mit `np.random.seed(42)` und `np.random.choice(…, replace=False)`; das ergibt den Anfang einer festen
+Zufallsreihenfolge des Testsets. Kleinere Teilmengen sind deshalb im Viertel enthalten, und das Viertel ließe sich
+ohne Neuberechnung auf das volle Testset erweitern.
+
+**Begründung, dass das Kriterium trägt** (eigene Rechnung): Gegenüber dem vollen Testset kommt die Streuung der
+Teilmenge hinzu, ungefähr SE_voll · √3, also ≈ 0,0066 für HM und ≈ 0,0031 für IA (SE aus den ARES-KI). Eine
+perfekte Reproduktion besteht |Δ| ≤ 0,02 damit bei HM mit etwa 98–99,8 % (je nachdem, ob das Testset mit dem von
+ARES identisch ist), bei IA praktisch immer. Das eigene 95-%-KI wird bei HM etwa doppelt so breit (≈ ±0,015
+statt ±0,0075).
+
+**Kriterium unverändert.** Das Ergebnis wird als „auf einem Viertel des Testsets“ gekennzeichnet. Eine Erweiterung
+auf das volle Testset ist nur zulässig, wenn sie vor der ersten AUROC-Berechnung beschlossen wird.
+
+**Folgeänderungen:** Die Zweitauswertung mit `best_model.pt` entfällt als Plan und wird nur bei verbleibendem
+Budget auf demselben Viertel gemacht (Validierungsverlust nur 0,0007 vom primären Checkpoint entfernt). FF2 (c)
+nutzt dasselbe Viertel, damit der Vergleich mit der Baseline gepaart ist. Die Notaufnahme-Aufgaben bleiben
+„falls die Inferenzkosten es zulassen“.
