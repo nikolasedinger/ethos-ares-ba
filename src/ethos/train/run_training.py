@@ -1,6 +1,7 @@
 import math
 import os
 import time
+from itertools import islice
 from pathlib import Path
 
 import hydra
@@ -17,6 +18,26 @@ from ..model import GPT2LMNoBiasModel
 from ..utils import load_model_checkpoint, setup_torch
 from .metrics import estimate_loss
 from .utils import ModelType, configure_optimizers, estimate_mfu, get_lr, make_infinite_loader
+
+
+class SkipOnceDistributedSampler(DistributedSampler):
+    """HPO patch: DistributedSampler that skips the first `skip` indices in its first pass only.
+
+    Used on resume so that the data order continues where the interrupted run stopped instead of
+    starting from the beginning of the permutation again. With skip=0 it is identical to
+    DistributedSampler.
+    """
+
+    def __init__(self, dataset, skip: int = 0, **kwargs):
+        super().__init__(dataset, **kwargs)
+        self.skip = skip
+
+    def __iter__(self):
+        it = super().__iter__()
+        if self.skip:
+            skip, self.skip = self.skip, 0
+            it = islice(it, skip, None)
+        return it
 
 
 @hydra.main(version_base=None, config_path="../configs", config_name="training")
@@ -74,7 +95,10 @@ def main(cfg: DictConfig):
     if master_process:
         logger.info(f"Tokens per iteration per worker: {tokens_per_iter:,}")
         out_dir.mkdir(parents=True, exist_ok=True)
-    ctx = setup_torch(device, cfg.dtype, 42 + seed_offset)
+    # HPO patch: seeds are configurable; the defaults (42 and 0) reproduce the original behaviour.
+    seed = cfg.get("seed", 42)
+    data_seed = cfg.get("data_seed", 0)
+    ctx = setup_torch(device, cfg.dtype, seed + seed_offset)
 
     train_dataset = TimelineDataset(
         cfg.data_fp,
@@ -86,14 +110,19 @@ def main(cfg: DictConfig):
     vocab_size = math.ceil(len(vocab) / 64) * 64
 
     train_dataset, val_dataset = train_dataset.train_test_split(cfg.val_size)
+    # HPO patch: only the training sampler gets `data_seed`; the validation windows stay fixed.
+    train_sampler = SkipOnceDistributedSampler(train_dataset, seed=data_seed) if ddp else None
     train_dataloader, val_dataloader = (
         DataLoader(
             dataset,
             batch_size=cfg.batch_size,
             shuffle=not ddp,
-            sampler=DistributedSampler(dataset) if ddp else None,
+            sampler=sampler,
         )
-        for dataset in [train_dataset, val_dataset]
+        for dataset, sampler in [
+            (train_dataset, train_sampler),
+            (val_dataset, DistributedSampler(val_dataset) if ddp else None),
+        ]
     )
     train_dataloader = make_infinite_loader(train_dataloader)
 
@@ -122,6 +151,23 @@ def main(cfg: DictConfig):
         best_metric_score = checkpoint["best_metric_score"]
         optimizer_state = checkpoint["optimizer"]
         wandb_path = checkpoint["wandb_path"]
+        if cfg.get("resume_skip_data", False):
+            # HPO patch: continue the data order of the interrupted run. Before the step at
+            # iteration iter_num, an uninterrupted run has drawn iter_num * grad_accum batches for
+            # training and eval_iters batches for each of the iter_num / eval_interval evaluations
+            # (estimate_loss also draws from the training loader). The first batch the resumed run
+            # draws is the one the interrupted run would have used next.
+            if not ddp:
+                raise ValueError("resume_skip_data requires torchrun (DistributedSampler)")
+            if iter_num % cfg.eval_interval != 0:
+                raise ValueError(f"iter_num {iter_num} is not a multiple of eval_interval")
+            rank_eval_iters = math.ceil(eval_iters / ddp_world_size)
+            skip_batches = (iter_num // cfg.eval_interval) * rank_eval_iters + (
+                iter_num * cfg.gradient_accumulation_steps
+            )
+            train_sampler.skip = skip_batches * cfg.batch_size
+            if master_process:
+                logger.info(f"Resume: skipping {skip_batches:,} batches of the training order")
     else:
         config = GPT2Config(
             vocab_size=vocab_size,
@@ -229,6 +275,20 @@ def main(cfg: DictConfig):
                     output = [None] * ddp_world_size
                     th.distributed.all_gather_object(output, losses[key])
                     losses[key] = sum(output) / ddp_world_size
+            if cfg.get("eval_mode_loss", False):
+                # HPO patch: ARES never calls model.eval(), so the loss above is computed with
+                # dropout active. Additionally measure the validation loss without dropout (the
+                # same fixed validation windows; the training loader is not touched).
+                model.eval()
+                eval_mode = estimate_loss(
+                    model, ctx, loaders=[("val", val_dataloader)], eval_iters=eval_iters
+                )
+                model.train()
+                if ddp:
+                    output = [None] * ddp_world_size
+                    th.distributed.all_gather_object(output, eval_mode["loss/val"])
+                    eval_mode["loss/val"] = sum(output) / ddp_world_size
+                losses["loss/val_eval_mode"] = eval_mode["loss/val"]
             if master_process:
                 logger.info(
                     "step {}: train loss {:.4f}, val loss {:.4f}".format(
@@ -237,6 +297,12 @@ def main(cfg: DictConfig):
                         losses["loss/val"],
                     )
                 )
+                if "loss/val_eval_mode" in losses:
+                    logger.info(
+                        "step {}: val loss without dropout {:.4f}".format(
+                            iter_num, losses["loss/val_eval_mode"]
+                        )
+                    )
                 if iter_num > 0:
                     checkpoint = {
                         "iter_num": iter_num,

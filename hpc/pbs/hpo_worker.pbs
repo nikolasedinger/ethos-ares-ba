@@ -1,0 +1,107 @@
+#!/bin/bash
+# HPO-Worker fuer FF2 (Random Search mit ASHA, docs/festlegungen_ff1_ff2.md; Code in hpo/).
+# Ein Job = ein Worker mit 1 bis 8 GPUs; je GPU laeuft ein Versuch. Beliebig viele Worker-Jobs koennen
+# gleichzeitig oder nacheinander laufen; sie teilen sich die Studie ueber eine Zustandsdatei auf Project
+# und setzen Versuche an ihrem letzten Checkpoint fort. Jeder Worker beendet seine Segmente vor dem
+# Ende seiner Walltime und hoert auf, wenn es fuer ihn nichts mehr zu tun gibt.
+#
+# Code: eigener Ordner /gpfs/project/$USER/ethos-hpo (hpc/deploy.sh ethos-hpo), damit ein Deploy nie
+#   laufende Jobs aus ethos-ares beruehrt. Waehrend HPO-Worker laufen, nicht nach ethos-hpo deployen.
+# Studie: /gpfs/project/$USER/hpo/$STUDY (state.json, results.csv, curves.csv, status.txt; nur
+#   Hyperparameter und Verlustwerte). Stand ansehen auf dem Login-Knoten:  cat /gpfs/project/$USER/hpo/ff2_asha/status.txt
+# Checkpoints: Scratch unter hpo/$STUDY/<Versuch>/ (Modellgewichte, keine Patientendaten).
+#
+# Daten: vault_tok nur lesend (-sharedstorage, mehrere Worker gleichzeitig). Passwortdatei der Kampagne
+#   /gpfs/scratch/$USER/.vault/tok_hpo.pw wird vom Job NICHT geloescht, weil Worker zu unvorhersehbaren
+#   Zeiten starten. Nach Ende der Suche von Hand loeschen und das Passwort von vault_tok aendern.
+#   (Die Inferenz nutzt eine eigene Datei tok.pw, die sie selbst loescht.)
+#   Anlegen auf dem Login-Knoten:
+#   ( umask 077; IFS= read -rsp "tok: " PW; printf '%s\n' "$PW" >/gpfs/scratch/$USER/.vault/tok_hpo.pw ); echo
+#
+# Abschicken:  qsub hpc/pbs/hpo_worker.pbs                       (4 GPUs, 72 h)
+#   1 GPU:     qsub -l select=1:ncpus=4:mem=40gb:ngpus=1:accelerator_model=a100 hpc/pbs/hpo_worker.pbs
+#   Andere Studie (z. B. Probelauf): qsub -v STUDY=probe hpc/pbs/hpo_worker.pbs
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N hpo_worker
+#PBS -q CUDA
+#PBS -l select=1:ncpus=16:mem=128gb:ngpus=4:accelerator_model=a100
+#PBS -l walltime=72:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+START=$(date +%s)
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+STUDY=${STUDY:-ff2_asha}
+CODE=$P/ethos-hpo
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+PT=$S/.vault/tok_hpo.pw
+MT=/tmp/$USER/hpotok_$JOBTAG
+GC=""; SMI=""
+cleanup() {
+  set +e
+  [ -n "$SMI" ] && kill $SMI 2>/dev/null
+  cd /
+  fusermount -u $MT 2>/dev/null
+  [ -n "$GC" ] && wait $GC 2>/dev/null
+  rmdir $MT 2>/dev/null
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $CODE/COMMIT 2>/dev/null || echo unbekannt)  Studie: $STUDY"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+[ -d $CODE/hpo ] || { echo "Kein HPO-Code in $CODE (hpc/deploy.sh ethos-hpo)"; exit 1; }
+
+# Ende der Walltime in Sekunden seit 1970, fuer die Planung der Segmente
+WT=$(qstat -f "$PBS_JOBID" 2>/dev/null | sed -n 's/.*Resource_List.walltime = //p' | head -1)
+[ -n "$WT" ] || { echo "Walltime nicht lesbar"; exit 1; }
+IFS=: read -r h m s <<< "$WT"
+WEND=$(( START + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+echo "Walltime $WT, Ende $(date -d @$WEND '+%F %T')"
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+[ -f "$PT" ] || { echo "Passwortdatei fehlt: $PT"; exit 1; }
+mkdir -p $MT
+gocryptfs -fg -q -ro -sharedstorage -passfile $PT $P/vault_tok $MT &
+GC=$!
+for i in $(seq 100); do
+  mountpoint -q $MT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+mountpoint -q $MT || { echo "Mount von vault_tok fehlgeschlagen (falsches Passwort?)"; exit 1; }
+echo "vault_tok nur lesend eingehaengt (Passwortdatei bleibt fuer weitere Worker)"
+mkdir -p $P/hpo $S/hpo/$STUDY
+
+GPULOG=$S/hpo/$STUDY/gpu_$JOBTAG.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,index,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 60 > "$GPULOG" &
+SMI=$!
+
+NGPU=$(echo "${CUDA_VISIBLE_DEVICES:-}" | tr ',' '\n' | grep -c . || true)
+THREADS=$(( ${NCPUS:-16} / (NGPU > 0 ? NGPU : 1) ))
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $CODE:/ethos --bind $MT:/tok --bind $S:/scratch --bind $P/hpo:/hpo_state \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+export TRITON_CACHE_DIR=/scratch/triton_cache
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+python -m hpo.worker --study /hpo_state/'"$STUDY"' --runs /scratch/hpo/'"$STUDY"' \
+  --data /tok/tokenized_datasets/mimic_ed/train --walltime-end '"$WEND"' --threads '"$THREADS"'
+' || RC=$?
+
+echo "Exit-Code Worker: $RC  Ende: $(date '+%F %T %Z')"
+awk -F', ' '{ if ($3+0 > m) m = $3+0; u += $4; n++ }
+  END { if (n) printf "GPU-Speicher max: %d MiB, mittlere Auslastung: %.0f %% (%d Messpunkte)\n", m, u/n, n }' "$GPULOG" || true
+cat $P/hpo/$STUDY/status.txt 2>/dev/null | head -12 || true
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC

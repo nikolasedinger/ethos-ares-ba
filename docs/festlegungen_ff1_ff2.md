@@ -20,6 +20,9 @@ Baseline-Training (Code-Konfiguration, 200k Iterationen) abgeschlossen, noch kei
 
 Vergleichswert MEDS-Tab (Tab. S1): HM 0,887, IA 0,918.
 
+*Hinweis: Das folgende Kriterium mit der Toleranz 0,02 ist durch die „Ergänzung vom 15.10.2026“ (unten)
+ersetzt und entscheidet nicht mehr über das Ergebnis. Es bleibt hier als ursprüngliche Fassung stehen.*
+
 **Reproduziert**, wenn für HM **und** IA gilt:
 1. |AUROC_eigen − AUROC_ARES| ≤ 0,02, und
 2. die eigene AUROC liegt über dem MEDS-Tab-Wert aus Tab. S1.
@@ -109,3 +112,103 @@ auf das volle Testset ist nur zulässig, wenn sie vor der ersten AUROC-Berechnun
 Budget auf demselben Viertel gemacht (Validierungsverlust nur 0,0007 vom primären Checkpoint entfernt). FF2 (c)
 nutzt dasselbe Viertel, damit der Vergleich mit der Baseline gepaart ist. Die Notaufnahme-Aufgaben bleiben
 „falls die Inferenzkosten es zulassen“.
+
+## Ergänzung vom 14.10.2026: Umsetzung der Suche
+
+Festgelegt vor dem Start der Suche (Code in `hpo/`, Worker-Job `hpc/pbs/hpo_worker.pbs`).
+
+**Zielgröße: Validierungsverlust ohne Dropout.** Der ARES-Code ruft nirgends `model.eval()` auf. Der
+Validierungsverlust im Trainingslog (und damit 0,8598 der Baseline) wird deshalb mit aktivem Dropout
+berechnet, und auch die Inferenz-Rollouts laufen mit aktivem Dropout (geprüft am 14.10.: ein Modell aus
+`load_model_checkpoint` steht auf `training=True`, zwei Vorwärtsläufe derselben Eingabe unter
+`inference_mode` liefern verschiedene Logits). Als Zielgröße würde der Verlust mit Dropout Konfigurationen mit
+viel Dropout systematisch benachteiligen. Die Suche misst deshalb bei jeder Evaluation zusätzlich den
+Validierungsverlust ohne Dropout auf denselben festen Validierungsfenstern (Patch `eval_mode_loss`) und nutzt
+diesen als Zielgröße. Der Wert mit Dropout wird mitgeschrieben. FF1 bleibt unverändert (ARES-Code wie
+veröffentlicht, also Inferenz mit Dropout); der Befund wird in der Arbeit berichtet.
+
+**Budget in Einheiten von 2^21 Tokens:** B = 14.310 Einheiten = 3,0010 · 10¹⁰ Tokens, Stufen 530 / 1.590 /
+4.770 / 14.310 Einheiten (B/27, B/9, B/3, B), Evaluation alle 106 Einheiten (≈ 2,2 · 10⁸ Tokens). So liegen
+Stufen, Evaluationen und Lernraten-Schedule für alle vier Schrittgrößen auf ganzen Iterationen. Aufwärmen 358
+Einheiten (2,5 %), Cosinus bis 7.155 Einheiten (50 %), danach `min_lr` = lr/60.
+
+**ASHA** nach Li et al. (2020, Algorithmus 2), selbst implementiert (Zustand in einer Datei auf Project,
+mehrere Worker-Jobs gleichzeitig). Eine Konfiguration rückt auf, sobald sie unter den bis dahin fertigen ihrer
+Stufe im besten Drittel liegt. Asynchron rücken dadurch etwas mehr Konfigurationen auf als bei synchronem
+Successive Halving (in Simulationen 29–31 / 11–14 / 4–8 statt 27 / 9 / 3); das gehört zum Verfahren und wird
+mit den tatsächlichen Zahlen berichtet. Die 81 Konfigurationen werden vorab mit festem Startwert (20261013)
+gezogen; Lernrate und Weight Decay auf 4 signifikante Stellen gerundet.
+
+**Feste Läufe bis B (nicht Teil von ASHA):** Code-Konfiguration mit drei Seeds (Torch-Seed 42/43/44,
+Datenreihenfolge 0/1/2; Seed 42/0 ist identisch mit der Einstellung aller ASHA-Konfigurationen) und
+Paper-Konfiguration (Lernrate 4e-4 konstant nach demselben Aufwärmen von 2,5 %, Weight Decay 0,01,
+β2 0,999, Schrittgröße und Dropout wie im Code; das Paper nennt kein Aufwärmen).
+
+**Fortsetzen aus Checkpoints:** ASHA setzt aufgerückte Konfigurationen am Checkpoint fort, ebenso Segmente,
+die wegen der Walltime aufgeteilt werden. Der Patch `resume_skip_data` setzt dabei die Datenreihenfolge an
+der Stelle fort, an der der unterbrochene Lauf stand (sonst beginnt sie nach jedem Fortsetzen von vorn).
+Getestet: Ein Lauf mit Unterbrechung und Fortsetzung ist ohne Dropout bitweise identisch mit einem
+ununterbrochenen. Der Zufallszustand für Dropout wird nicht wiederhergestellt (statistisch gleichwertig).
+Mit den Voreinstellungen der Patches (`seed=42`, `data_seed=0`, `resume_skip_data=false`,
+`eval_mode_loss=false`) ist das Training bitweise identisch mit dem unveränderten ARES-Code.
+
+## Ergänzung vom 15.10.2026: Reproduktionskriterium FF1 (ersetzt die Toleranz 0,02)
+
+Festgelegt vor jeder AUROC-Berechnung (bis heute wurde keine AUROC berechnet, die Inferenzergebnisse wurden
+nicht ausgewertet). Anlass: Die Toleranz 0,02 war gewählt, nicht abgeleitet; Rückfrage von Prof. Stegmaier am
+15.10. Das neue Kriterium trennt zwei Fragen und kommt ohne frei gewählte Toleranz aus.
+
+**Notation.** θ̂ = eigene AUROC auf dem festen Viertel des Testsets (`recent_model.pt`, N = 100), θ_A = ARES-Wert
+aus Tab. S1 („Overall“): HM 0,940 [0,932; 0,947], IA 0,932 [0,928; 0,935]. MEDS-Tab (Tab. S1): HM 0,887,
+IA 0,918. Alle Bootstrap-Verfahren mit festem Startwert, 2.000 Wiederholungen, falls nicht anders angegeben.
+
+**A. Konsistenz (Vorhersageintervall).** Übertragung des Prinzips von Patil, Peng & Leek (2016) und
+Spence & Stanley (2016): Bei einer perfekten Reproduktion ist θ̂ − θ_A näherungsweise normalverteilt mit
+Mittelwert 0 und der Summe der Varianzen aller Zufallsquellen. A ist erfüllt, wenn
+θ̂ ∈ θ_A ± 1,96 · √(V_sub + 2 · (V_seed + V_MC)).
+- V_sub (Teilmenge statt volles Testset): SE²_Viertel · (1 − f) mit f = 10.744 / 42.977; SE_Viertel aus einem
+  Bootstrap über Patienten (patient_id) auf dem Viertel.
+- V_MC (100 Rollouts je Fall): Varianz der AUROC über 200 Bootstrap-Ziehungen der Rollouts innerhalb jedes
+  Falls, Patienten fest.
+- V_seed (Training): Stichprobenvarianz der AUROC über drei Trainingsläufe (Baseline und zwei Seed-Läufe, siehe
+  unten) auf dem ersten Sechzehntel des Testsets, abzüglich des Rollout-Anteils dieser Läufe (V_MC auf dem
+  Sechzehntel), nach unten bei 0 begrenzt. Weil auf dem Sechzehntel gemessen, eher zu groß (konservativ).
+- Faktor 2: Seed- und Rollout-Streuung treten bei ARES und bei mir auf; für ARES wird dieselbe Streuung
+  angenommen (nicht prüfbar).
+- Primäres Szenario: Testset identisch mit ARES (Timeline- und Patientenzahlen stimmen exakt überein), daher kein
+  Term für die Stichprobe des Testsets. Sensitivitätsanalysen: (i) Testset unabhängig, zusätzlich + SE²_A mit
+  SE_A = halbe KI-Breite / 1,96 aus Tab. S1; (ii) V_seed an der oberen 95-%-Grenze (χ², 2 Freiheitsgrade).
+- Rechnung auf der AUROC-Skala.
+
+**C. Schlussfolgerung des Papers.** C ist erfüllt, wenn die untere Grenze des eigenen 95-%-KI (Bootstrap über
+Patienten auf dem Viertel) über dem MEDS-Tab-Wert liegt, ETHOS also weiterhin besser ist als das beste
+Vergleichsverfahren in Tab. S1.
+
+**Urteil je Endpunkt (HM, IA):**
+- A und C erfüllt: reproduziert.
+- C erfüllt, A nicht: Schlussfolgerung bestätigt, Zahlenwert weicht mehr ab, als der Zufall erklärt (Ursache
+  untersuchen).
+- A erfüllt, C nicht: Zahlenwert mit ARES vereinbar, Überlegenheit gegenüber MEDS-Tab auf dem Viertel nicht
+  gesichert.
+- Weder A noch C: nicht reproduziert.
+
+FF1 gilt als reproduziert, wenn beide Endpunkte „reproduziert“ sind; sonst wird das Urteil je Endpunkt berichtet.
+
+**Immer berichtet:** θ̂ − θ_A mit 95-%-KI, alle Varianzterme einzeln, beide Sensitivitätsanalysen. Die frühere
+Toleranz 0,02 wird nur noch beschreibend genannt (|θ̂ − θ_A| ≤ 0,02 ja/nein).
+
+**Ergänzende Aufgaben:** PS und Composite stammen aus denselben Inferenzläufen und werden genauso geprüft (A mit
+denselben Varianztermen, C gegen MEDS-Tab in Tab. S1). Notaufnahme-Aufgaben, falls gerechnet, nur beschreibend.
+
+**Grenzen der Interpretation (vorab benannt):** (1) Hat ARES den besten von mehreren Läufen oder Checkpoints
+berichtet, ist θ_A nach oben verzerrt und A schlägt bei einer korrekten Reproduktion eher fehl. (2) Gleiche
+Streuung bei ARES ist angenommen. (3) Welcher Checkpoint die Paper-Zahlen lieferte, ist unbekannt (primär
+`recent_model.pt`). (4) Inferenz mit aktivem Dropout wie im ARES-Code.
+
+**Seed-Studie (Datengrundlage für V_seed).** Zwei zusätzliche Trainingsläufe nach dem Baseline-Protokoll
+(`hpc/pbs/train_baseline.pbs`: Code-Konfiguration, 200.000 Iterationen, 4 GPUs), einzige Änderung Torch-Seed /
+Datenreihenfolge 43 / 1 und 44 / 2 (Patch `seed`, `data_seed`, sonst Voreinstellungen). Inferenz HM und IA mit
+`recent_model.pt`, N = 100, `subset=0.0625` (erstes Sechzehntel, 2.686 Fälle). Diese Fälle sind wegen der
+festen Zufallsreihenfolge im Viertel enthalten; die Baseline-Werte dafür stammen aus deren Viertel-Lauf. Kosten
+etwa 260 GPU-h Training und 134 GPU-h Inferenz. Drei Läufe liefern nur die Größenordnung der Seed-Streuung; so
+wird es berichtet.
