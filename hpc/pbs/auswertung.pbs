@@ -1,0 +1,122 @@
+#!/bin/bash
+# Auswertung FF1 (auswertung/ff1.py): AUROC, Bootstraps, Kriterium A und C, Vergleich best/recent.
+# Festlegungen: docs/festlegungen_ff1_ff2.md (15.10. und 21.10.2026).
+#   Eingabe:  vault_res (Baseline, Viertel) und, falls vorhanden, vault_res_seed (Seed-Studie), beide NUR LESEND.
+#             Waehrend der Auswertung haelt der Job die Sperre des Containers, damit kein Inferenzjob gleichzeitig
+#             schreibt. Deshalb nur abschicken, wenn kein Inferenzjob fuer diese Container wartet oder laeuft
+#             (der Job prueft das ueber qstat und RESV und bricht sonst ab; ein spaeter startender Inferenzjob
+#             wuerde an der Sperre scheitern).
+#   Ausgabe:  nur Aggregate (AUROC, Varianzen, Zaehlungen) nach /gpfs/project/$USER/auswertung/ff1_<Job>/
+#             (bericht.txt, ergebnis.json) und in die .o-Datei. Nichts je Patient oder Fall.
+# Parameter ueber -v:
+#   KEEPPW  1 = Kampagnen-Passwortdateien <RESV>_kampagne.pw benutzen und liegen lassen (wie infer.pbs);
+#           sonst eigene Dateien res_auswertung.pw und res_seed_auswertung.pw (nie die der Inferenzjobs),
+#           nach dem Einhaengen oder beim Abbruch geloescht.
+#   SEED    0 = Seed-Container nicht einhaengen (Kriterium A bleibt dann offen). Standard 1, falls vorhanden.
+#   INCOMPLETE  1 = unvollstaendige Inferenzlaeufe trotzdem auswerten (nur zur Ansicht, kein Urteil darauf).
+#   JOBSEL  Auswahl, falls ein Ergebnisordner mehrere Jobordner hat, z. B.
+#           JOBSEL=hospital_mortality/best_subset0.25=23800001_hpc_batch (mehrere mit + trennen)
+#   FORCE   1 = trotz wartender Inferenzjobs starten
+# Abschicken (CPU-Job, ohne -q):  qsub -v KEEPPW=1 hpc/pbs/auswertung.pbs
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N auswertung
+#PBS -l select=1:ncpus=4:mem=16gb
+#PBS -l walltime=01:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+OUT=$P/auswertung/ff1_$JOBTAG
+MR=/tmp/$USER/evres_$JOBTAG
+MS=/tmp/$USER/evseed_$JOBTAG
+PIDS=""; LOCKS=""; PWFILES=""; PWDEL=0
+cleanup() {  # set +e, damit ein Fehler hier nicht das Aushaengen verhindert
+  set +e
+  [ $PWDEL = 1 ] || [ "${KEEPPW:-0}" = 1 ] || rm -f $PWFILES
+  cd /
+  for m in $MS $MR; do fusermount -u $m 2>/dev/null || true; done
+  for p in $PIDS; do wait $p 2>/dev/null || true; done
+  rmdir $MS $MR 2>/dev/null || true
+  for l in $LOCKS; do rm -rf $l; done
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
+[ -f $P/ethos-ares/auswertung/ff1.py ] || { echo "auswertung/ff1.py fehlt (hpc/deploy.sh)"; exit 1; }
+
+# Kein Inferenzjob fuer einen der Container darf warten oder laufen (er wuerde an der Sperre scheitern oder
+# schreibt gerade). Container eines Inferenzjobs aus RESV in Variable_List, ohne Angabe vault_res.
+USE_SEED=0
+[ "${SEED:-1}" = 1 ] && [ -d $P/vault_res_seed ] && USE_SEED=1
+MINE="vault_res"; [ $USE_SEED = 1 ] && MINE="vault_res vault_res_seed"
+WAIT=""
+for J in $(qstat -u $USER 2>/dev/null | awk '$4 ~ /^infer/ && $10 ~ /^[QRH]$/ {print $1}' || true); do
+  R=$(qstat -f "$J" 2>/dev/null | tr -d '\n\t' | grep -o 'RESV=[A-Za-z0-9_]*' | head -1 | cut -d= -f2 || true)
+  R=${R:-vault_res}
+  for M in $MINE; do [ "$R" = "$M" ] && WAIT="$WAIT $J($R)"; done
+done
+if [ -n "$WAIT" ] && [ "${FORCE:-0}" != 1 ]; then
+  echo "Abbruch: Inferenzjob(s) fuer diese Container wartend oder aktiv:$WAIT"; exit 1
+fi
+
+pwfile() {  # Container -> Passwortdatei
+  if [ "${KEEPPW:-0}" = 1 ]; then echo $S/.vault/${1}_kampagne.pw; else echo $S/.vault/${1#vault_}_auswertung.pw; fi
+}
+take_lock() {
+  local l=$P/.$1.lock
+  if mkdir $l 2>/dev/null; then
+    LOCKS="$LOCKS $l"; echo "$JOBTAG $(hostname) $(date '+%F %T') auswertung" > $l/job
+  else
+    echo "Abbruch: $1 ist belegt: $(cat $l/job 2>/dev/null)"; exit 1
+  fi
+}
+mount_ro() {  # Container Mountpunkt Passwortdatei
+  [ -f "$3" ] || { echo "Passwortdatei fehlt: $3"; exit 1; }
+  mkdir -p "$2"
+  gocryptfs -fg -q -ro -passfile "$3" "$P/$1" "$2" &
+  local pid=$!; PIDS="$PIDS $pid"
+  for i in $(seq 100); do
+    mountpoint -q "$2" && break
+    kill -0 $pid 2>/dev/null || break
+    sleep 0.2
+  done
+  mountpoint -q "$2" || { echo "Mount von $1 fehlgeschlagen (falsches Passwort?)"; exit 1; }
+  echo "Eingehaengt: $1 nur lesend"
+}
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+PR=$(pwfile vault_res); PWFILES="$PR"
+[ $USE_SEED = 1 ] && { PSEED=$(pwfile vault_res_seed); PWFILES="$PWFILES $PSEED"; }
+take_lock vault_res
+mount_ro vault_res $MR $PR
+SEEDBIND=""; SEEDARG=""
+if [ $USE_SEED = 1 ]; then
+  take_lock vault_res_seed
+  mount_ro vault_res_seed $MS $PSEED
+  SEEDBIND="--bind $MS:/res_seed"; SEEDARG="--res-seed /res_seed"
+else
+  echo "Seed-Container nicht eingehaengt: Kriterium A bleibt offen"
+fi
+if [ "${KEEPPW:-0}" = 1 ]; then echo "Kampagnen-Passwortdateien bleiben liegen"
+else rm -f $PWFILES; echo "Passwortdateien geloescht"; fi
+PWDEL=1
+
+ARGS="$SEEDARG"
+[ "${INCOMPLETE:-0}" = 1 ] && ARGS="$ARGS --allow-incomplete"
+if [ -n "${JOBSEL:-}" ]; then
+  for j in $(echo "$JOBSEL" | tr "+" " "); do ARGS="$ARGS --job $j"; done
+fi
+mkdir -p $OUT
+RC=0
+apptainer exec --contain --writable-tmpfs \
+  --bind $P/ethos-ares:/ethos --bind $MR:/res $SEEDBIND --bind $OUT:/out \
+  $P/containers/ethos.sif \
+  bash -c 'export TZ=Europe/Berlin; cd /ethos && python -m auswertung.ff1 --res /res --out /out '"$ARGS" \
+  || RC=$?
+echo "Exit-Code: $RC  Ende: $(date '+%F %T %Z')"
+echo "Ergebnis (nur Aggregate): $OUT"
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC

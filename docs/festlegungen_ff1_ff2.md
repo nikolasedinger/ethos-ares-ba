@@ -233,3 +233,43 @@ Ereignis nach Verwerfen der Rollouts, die nicht mit `token_of_interest` enden od
 AUROC mit `roc_auc_score` (nicht die geglättete Gauß-Kurve); PS und Composite wie in den Festlegungen. Das Paper
 berechnet KIs mit 1.000 Bootstraps über Fälle; diese werden zum Vergleich mit berichtet, für A und C gelten die
 Verfahren aus der Ergänzung vom 15.10.
+
+## Ergänzung vom 21.10.2026 (2): Rechendetails der Auswertung
+
+Festgelegt vor jeder AUROC-Berechnung. Die Ergänzung vom 15.10. lässt einige Rechenschritte offen; sie werden hier
+so festgelegt, wie sie in `auswertung/ff1.py` umgesetzt sind (Job `hpc/pbs/auswertung.pbs`).
+
+**Risiko, Label, AUROC.** Verwerfen der Rollouts, Risiko je Fall und Label wie in der Ergänzung vom 21.10. (in der
+Sandbox auf synthetischen Daten geprüft: identisch mit `preprocess_inference_results` und den Filtern aus
+`figures.ipynb`). AUROC als Mann-Whitney-Statistik mit halber Wertung bei Gleichstand, gleich `roc_auc_score`.
+
+**Zufall.** Alle Bootstraps mit festem Startwert 20261021, je Zweck ein eigener Zufallsstrom.
+
+**Patienten-Bootstrap (SE, KI, Kriterium C).** 2.000 Ziehungen von Patienten mit Zurücklegen; jede Aufnahme eines
+gezogenen Patienten zählt so oft, wie der Patient gezogen wurde. SE = Standardabweichung der 2.000 AUROCs,
+95-%-KI = 2,5- und 97,5-%-Perzentil. KI der Differenz zu ARES = dieses KI minus θ_A.
+
+**V_sub** = SE² · (1 − f) mit f = Fallzahl / Testsetgröße laut Inferenzlog (10.744 / 42.977). Weil die Teilmenge
+über Fälle und nicht über Patienten gezogen wurde, ist der Patienten-Bootstrap hier leicht konservativ (in einer
+Simulation mit synthetischen Daten etwa 20 % zu große Varianz); das festgelegte Verfahren bleibt.
+
+**V_MC.** 200 Ziehungen. Je Fall werden alle Rollouts, auch die später verworfenen, mit Zurücklegen neu gezogen,
+dann wie im Paper verworfen und gemittelt; ein Fall ohne gültigen Rollout fällt in dieser Ziehung weg.
+V_MC = Varianz der 200 AUROCs.
+
+**V_seed.** Fälle = gemeinsame Fälle der drei Läufe (Baseline-Viertel auf die Fälle der Seed-Läufe eingeschränkt).
+s² = Stichprobenvarianz (n − 1) der drei AUROCs, V_MC je Lauf auf diesen Fällen wie oben.
+V_seed = max(0, s² − Mittelwert der drei V_MC). Obere Grenze für die Sensitivitätsanalyse: einseitige
+95-%-Grenze 2 · s² / χ²₀,₀₅(2) = 2 · s² / 0,1026, davon ebenso der mittlere V_MC abgezogen, nach unten bei 0
+begrenzt.
+
+**Vollständigkeit.** Ein Lauf wird nur bewertet, wenn die Fallzahl dem Soll entspricht und jeder Fall 100 Rollouts
+hat. Sonst gibt es kein Urteil; die Abweichung wird berichtet.
+
+**Nur zum Vergleich berichtet.** Fall-Bootstrap wie im Paper (1.000 Ziehungen, Perzentil; die Ziehungen des Papers
+selbst sind nicht reproduzierbar). Unterschied `best_model.pt` − `recent_model.pt`: gepaarter Patienten-Bootstrap
+(gleiche Gewichte für beide), zusätzlich ein KI mit der Rollout-Streuung beider Läufe
+(Differenz ± 1,96 · √(SE² + V_MC,best + V_MC,recent)).
+
+**Referenzwerte für PS und Composite** (Tab. S1, arXiv v4, wie für HM und IA): PS 0,853 [0,848; 0,858],
+MEDS-Tab 0,815; Composite 0,906 [0,902; 0,909], MEDS-Tab 0,879.
