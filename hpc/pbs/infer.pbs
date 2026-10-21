@@ -9,6 +9,16 @@
 #   CKPTS   recent und/oder best, durch ":" getrennt (Standard recent, siehe Festlegungen)
 #   SUBSET  Anteil oder Anzahl der Testfaelle (Standard 0.002 = Kostenmessung); FULL=1 fuer alle
 #   REP     Rollouts je Fall (Standard 100, wie im Paper)
+#   MODEL   Modell (Standard baseline_code: Checkpoints aus /gpfs/project/$USER/models/baseline_code,
+#           Ergebnisse unter inference/<Aufgabe>/<Checkpoint>...). Fuer die Seed-Studie z. B. MODEL=seed_43:
+#           Checkpoints aus Scratch runs/seed_43, Ergebnisse unter inference/<Aufgabe>/seed_43_<Checkpoint>...
+#           Seed-Studie (Festlegung 15.10.): -v MODEL=seed_43,TASKS=hospital_mortality:icu_admission,SUBSET=0.0625
+#   RESV    Ergebniscontainer (Standard vault_res). Jeder Container hat eine eigene Sperre, Jobs mit verschiedenen
+#           Containern koennen also gleichzeitig laufen.
+#   KEEPPW  1 = Kampagnen-Passwortdateien benutzen und NICHT loeschen: tok_hpo.pw fuer vault_tok und
+#           <RESV>_kampagne.pw fuer den Ergebniscontainer (z. B. vault_res_kampagne.pw). Fuer mehrere Jobs, die zu
+#           unbekannten Zeiten starten. Nach der Kampagne von Hand loeschen und die Passwoerter aendern.
+#           Ohne KEEPPW wie bisher: tok.pw und res.pw (bzw. <RESV ohne vault_>.pw), nach dem Einhaengen geloescht.
 #   CHUNK   Rollouts je Ergebnisdatei (Standard 1000, voll 50000). ethos_infer schreibt erst, wenn
 #           CHUNK Ergebnisse beisammen sind (Code-Standard 128000); kleine Werte heissen, dass bei
 #           Walltime-Abbruch die bis dahin fertigen Faelle erhalten bleiben.
@@ -46,21 +56,23 @@ S=/gpfs/scratch/$USER
 JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
 TASKS=${TASKS:-hospital_mortality:icu_admission}
 CKPTS=${CKPTS:-recent}
+MODEL=${MODEL:-baseline_code}
 REP=${REP:-100}
 if [ "${FULL:-0}" = 1 ]; then SUBSET_ARG=""; LABEL=voll; CHUNK=${CHUNK:-50000}
 else SUBSET=${SUBSET:-0.002}; SUBSET_ARG="subset=$SUBSET"; LABEL=subset$SUBSET; CHUNK=${CHUNK:-1000}; fi
-PT=$S/.vault/tok.pw
-PR=$S/.vault/res.pw
+RESV=${RESV:-vault_res}
+if [ "${KEEPPW:-0}" = 1 ]; then PT=$S/.vault/tok_hpo.pw; PR=$S/.vault/${RESV}_kampagne.pw
+else PT=$S/.vault/tok.pw; PR=$S/.vault/${RESV#vault_}.pw; fi
 MT=/tmp/$USER/inftok_$JOBTAG
 MR=/tmp/$USER/infres_$JOBTAG
-LOCK=$P/.vault_res.lock
-CK=$S/runs/baseline_code/infer_ckpt
+LOCK=$P/.$RESV.lock
+CK=$S/runs/$MODEL/infer_ckpt
 PIDS=""
 LOCKED=0
 PWDEL=0
 cleanup() {  # laeuft bei jedem Ende; set +e, damit ein Fehler hier nicht das Aushaengen verhindert
   set +e
-  [ $PWDEL = 1 ] || rm -f $PT $PR
+  [ $PWDEL = 1 ] || [ "${KEEPPW:-0}" = 1 ] || rm -f $PT $PR
   [ -n "${SMI:-}" ] && kill $SMI 2>/dev/null
   cd /
   for m in $MR $MT; do fusermount -u $m 2>/dev/null || true; done
@@ -69,16 +81,17 @@ cleanup() {  # laeuft bei jedem Ende; set +e, damit ein Fehler hier nicht das Au
   [ $LOCKED = 1 ] && rm -rf $LOCK
 }
 trap cleanup EXIT
+case "$MODEL" in baseline_code|seed_[0-9]*) ;; *) echo "Unbekanntes MODEL: $MODEL"; exit 1 ;; esac
 echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
 echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
-echo "Aufgaben: $TASKS  Checkpoints: $CKPTS  Umfang: $LABEL  Rollouts: $REP  Chunk: $CHUNK"
+echo "Modell: $MODEL  Container: $RESV  Aufgaben: $TASKS  Checkpoints: $CKPTS  Umfang: $LABEL  Rollouts: $REP  Chunk: $CHUNK"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
 # Nur ein Job darf vault_res gleichzeitig beschreiben (mkdir ist atomar).
 if mkdir $LOCK 2>/dev/null; then
   LOCKED=1; echo "$JOBTAG $(hostname) $(date '+%F %T')" > $LOCK/job
 else
-  echo "Abbruch: vault_res ist von einem anderen Job belegt: $(cat $LOCK/job 2>/dev/null)."
+  echo "Abbruch: $RESV ist von einem anderen Job belegt: $(cat $LOCK/job 2>/dev/null)."
   echo "Laeuft dieser Job nicht mehr (qstat), die Sperre mit 'rm -r $LOCK' entfernen."; exit 1
 fi
 
@@ -97,9 +110,11 @@ mount_vault() {  # Container Mountpunkt Passwortdatei [-ro]
 }
 module load gocryptfs/1.7.1 apptainer/1.2.5
 mount_vault $P/vault_tok $MT $PT -ro
-mount_vault $P/vault_res $MR $PR
-rm -f $PT $PR; PWDEL=1
-echo "Passwortdateien geloescht: $([ -e $PT ] || [ -e $PR ] && echo NEIN || echo ja)"
+[ -d $P/$RESV ] || { echo "Container fehlt: $P/$RESV"; exit 1; }
+mount_vault $P/$RESV $MR $PR
+if [ "${KEEPPW:-0}" = 1 ]; then PWDEL=1; echo "Kampagnen-Passwortdateien bleiben liegen"
+else rm -f $PT $PR; PWDEL=1; fi
+[ "${KEEPPW:-0}" = 1 ] || echo "Passwortdateien geloescht: $([ -e $PT ] || [ -e $PR ] && echo NEIN || echo ja)"
 mkdir -p $MR/inference $MR/logs $MR/hydra_outputs $CK
 
 GPULOG=$S/runs/infer_gpu_$JOBTAG.csv
@@ -126,8 +141,11 @@ NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
 echo "sichtbare GPUs: $NGPU"
 FEHL=0
 for C in $(echo '"$CKPTS"' | tr ":" " "); do
-  SRC=/models/baseline_code/${C}_model.pt
-  DST=/scratch/runs/baseline_code/infer_ckpt/${C}_model_ohne_wandb.pt
+  M='"$MODEL"'
+  if [ $M = baseline_code ]; then SRC=/models/baseline_code/${C}_model.pt; O=$C
+  else SRC=/scratch/runs/$M/${C}_model.pt; O=${M}_$C; fi
+  [ -f $SRC ] || { echo "Checkpoint fehlt: $SRC"; exit 1; }
+  DST=/scratch/runs/$M/infer_ckpt/${C}_model_ohne_wandb.pt
   [ -f $DST ] || python -c "
 import torch, sys, os
 ck = torch.load(sys.argv[1], map_location=\"cpu\", weights_only=False)
@@ -136,19 +154,19 @@ torch.save(ck, sys.argv[2] + \".tmp\")
 os.replace(sys.argv[2] + \".tmp\", sys.argv[2])
 " $SRC $DST
   for T in $(echo '"$TASKS"' | tr ":" " "); do
-    LOG=/res/logs/infer_${T}_${C}_'"$LABEL"'_'"$JOBTAG"'.log
+    LOG=/res/logs/infer_${T}_${O}_'"$LABEL"'_'"$JOBTAG"'.log
     ST=$(date +%s)
-    echo "=== $T mit $C, Start $(date "+%F %T")"
+    echo "=== $T mit $O, Start $(date "+%F %T")"
     RCI=0
     ethos_infer task=$T model_fp=$DST input_dir=/tok/tokenized_datasets/mimic_ed/test \
-      output_dir=/res/inference/$T/$C output_fn='"$JOBTAG"' '"$SUBSET_ARG"' \
-      rep_num='"$REP"' n_gpus=$NGPU timeout=3600 result_chunk_size='"$CHUNK"' hydra.run.dir=/res/hydra_outputs/'"$JOBTAG"'_${T}_$C \
+      output_dir=/res/inference/$T/$O output_fn='"$JOBTAG"' '"$SUBSET_ARG"' \
+      rep_num='"$REP"' n_gpus=$NGPU timeout=3600 result_chunk_size='"$CHUNK"' hydra.run.dir=/res/hydra_outputs/'"$JOBTAG"'_${T}_$O \
       > $LOG 2>&1 || RCI=$?
     echo "Exit-Code $RCI, Dauer $(( $(date +%s) - ST )) s"
     [ $RCI = 0 ] || FEHL=$((FEHL + 1))
     grep -E "Number of samples|Full dataset size|Time limit|Results will be saved|Workers finished|timed out|Lunching only" $LOG | sed -E "s/.* - //" || true
     echo "Tracebacks im Log: $(grep -c Traceback $LOG || true)"
-    python - "$T" "$C" "$(( $(date +%s) - ST ))" "$LOG" <<PYEOF || true
+    python - "$T" "$O" "$(( $(date +%s) - ST ))" "$LOG" <<PYEOF || true
 import sys, glob, re, polars as pl
 t, c, sec = sys.argv[1], sys.argv[2], int(sys.argv[3])
 m = re.search(r"Number of samples: ([0-9,]+)", open(sys.argv[4]).read())

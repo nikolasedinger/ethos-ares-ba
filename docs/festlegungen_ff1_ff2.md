@@ -158,7 +158,7 @@ Festgelegt vor jeder AUROC-Berechnung (bis heute wurde keine AUROC berechnet, di
 nicht ausgewertet). Anlass: Die Toleranz 0,02 war gewählt, nicht abgeleitet; Rückfrage von Prof. Stegmaier am
 15.10. Das neue Kriterium trennt zwei Fragen und kommt ohne frei gewählte Toleranz aus.
 
-**Notation.** θ̂ = eigene AUROC auf dem festen Viertel des Testsets (`recent_model.pt`, N = 100), θ_A = ARES-Wert
+**Notation.** θ̂ = eigene AUROC auf dem festen Viertel des Testsets (`recent_model.pt`, N = 100; am 21.10. geändert auf `best_model.pt`, siehe unten), θ_A = ARES-Wert
 aus Tab. S1 („Overall“): HM 0,940 [0,932; 0,947], IA 0,932 [0,928; 0,935]. MEDS-Tab (Tab. S1): HM 0,887,
 IA 0,918. Alle Bootstrap-Verfahren mit festem Startwert, 2.000 Wiederholungen, falls nicht anders angegeben.
 
@@ -212,3 +212,24 @@ Datenreihenfolge 43 / 1 und 44 / 2 (Patch `seed`, `data_seed`, sonst Voreinstell
 festen Zufallsreihenfolge im Viertel enthalten; die Baseline-Werte dafür stammen aus deren Viertel-Lauf. Kosten
 etwa 260 GPU-h Training und 134 GPU-h Inferenz. Drei Läufe liefern nur die Größenordnung der Seed-Streuung; so
 wird es berichtet.
+
+## Ergänzung vom 21.10.2026: Primärer Checkpoint ist `best_model.pt`
+
+Festgelegt vor jeder AUROC-Berechnung (die bisherigen Inferenzergebnisse wurden nicht ausgewertet).
+
+**Neuer Beleg:** Das Notebook `notebooks/figures.ipynb`, das die Tabellen und Abbildungen des Papers erzeugt, liest
+die Ergebnisse aus dem Ordner `mimic_ed_layer_6_do_0.3_best_l5gzyv8t`. `scripts/run_inference.sh` benennt den
+Ergebnisordner `<dataset>_<model>_${model_variant%_*}`, aus `best_model.pt` wird also `…_best`, aus
+`recent_model.pt` würde `…_recent`; `l5gzyv8t` ist die von `run_inference.py` angehängte wandb-Run-ID. Die
+Paper-Zahlen stammen damit sehr wahrscheinlich von `best_model.pt`, obwohl das Skript `recent_model.pt` voreinstellt.
+
+**Änderung:** Primärer Checkpoint für FF1 (θ̂ in Kriterium A und C) ist `best_model.pt` der Baseline, ausgewertet auf
+demselben festen Viertel (HM und IA, N = 100). `recent_model.pt` wird Zweitauswertung auf denselben Fällen; der
+Unterschied zwischen beiden wird gepaart berichtet. In der Seed-Studie wird entsprechend `best_model.pt` der beiden
+Seed-Läufe ausgewertet (erstes Sechzehntel), damit V_seed zum primären Checkpoint passt.
+
+**Auswertung wie im Paper (aus `figures.ipynb`, Zelle 16/18/20/22/34):** Risiko je Fall = Anteil der Rollouts mit
+Ereignis nach Verwerfen der Rollouts, die nicht mit `token_of_interest` enden oder deren Token `TIMELINE_END` ist;
+AUROC mit `roc_auc_score` (nicht die geglättete Gauß-Kurve); PS und Composite wie in den Festlegungen. Das Paper
+berechnet KIs mit 1.000 Bootstraps über Fälle; diese werden zum Vergleich mit berichtet, für A und C gelten die
+Verfahren aus der Ergänzung vom 15.10.
