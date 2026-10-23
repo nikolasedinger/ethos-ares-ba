@@ -273,3 +273,33 @@ selbst sind nicht reproduzierbar). Unterschied `best_model.pt` − `recent_model
 
 **Referenzwerte für PS und Composite** (Tab. S1, arXiv v4, wie für HM und IA): PS 0,853 [0,848; 0,858],
 MEDS-Tab 0,815; Composite 0,906 [0,902; 0,909], MEDS-Tab 0,879.
+
+## Ergänzung vom 23.10.2026: Umsetzung der Verifikation (FF2 b)
+
+Festgelegt nach Abschluss der Suche und **vor** dem Start der Verifikationsläufe. Der Abschnitt „Verifikation“ oben
+legt Anzahl, Länge und Schedule fest, aber nicht die Auswahl und den Vergleich; das wird hier ergänzt.
+
+**Auswahl:** die zwei Konfigurationen mit dem kleinsten Validierungsverlust ohne Dropout bei B (Zielgröße der
+Suche): t025 (lr 1,599e-3, Weight Decay 0,003464, Dropout 0,15; 0,8490) und t027 (lr 1,225e-3, Weight Decay
+0,02232, Dropout 0,10; 0,8534). Beide nutzen 2^20 Tokens je Schritt, passen also zur Vorgabe oben. Nicht
+ausgewählt wird t010, obwohl sie in den Stufen 0 und 1 vorne lag: Ihr Verlust stieg von B/3 (0,8601) nach B
+(0,8675); das wird als Befund zur Stabilität der Rangfolge berichtet.
+
+**Lauf:** 100.000 Iterationen, Aufwärmen 5.000, Cosinus-Abklingen bis 100.000, `min_lr` = lr/60 (Verhältnis der
+ARES-Konfiguration 1e-5 / 6e-4, wie in der Suche), β2 0,95, Seed 42 / Datenreihenfolge 0 wie in der Suche, sonst
+wie die Baseline (4 GPUs, Evaluation alle 1.500 Iterationen, `val_size=6`). Zusätzlich `eval_mode_loss=true`.
+Job `hpc/pbs/train_verif.pbs`.
+
+**Checkpoint:** `best_model.pt` nach der ARES-Regel (kleinster Validierungsverlust mit Dropout), wie bei Baseline und
+Seed-Läufen. Muss ein Lauf fortgesetzt werden, gilt wie bei seed44 das Minimum über den ganzen Lauf.
+
+**Vergleich mit der Baseline (Validierungsverlust ohne Dropout, dieselben Validierungsfenster):** Für Baseline,
+seed43 und seed44 wird der Verlust ohne Dropout von `best_model.pt` nachträglich berechnet
+(`auswertung/val_ohne_dropout.py`, Job `hpc/pbs/val_ohne_dropout.pbs`; geprüft an zwei Versuchen der Suche, deren
+Wert im Training geloggt wurde). Verglichen wird der Wert von `best_model.pt` des Verifikationslaufs mit dem der
+Baseline. Ein Unterschied gilt als echt, wenn er größer ist als die Spannweite der drei Code-Läufe (Baseline,
+seed43, seed44) bei voller Länge. Berichtet werden außerdem die ganzen Lernkurven ohne Dropout und der Wert am Ende
+(Iteration 99.000), damit eine spätere Überanpassung sichtbar bleibt.
+
+**Klinischer Vergleich (FF2 c)** wird erst nach dem Ergebnis dieses Vergleichs entschieden (Kosten ≈ 270 GPU-h je
+Checkpoint auf dem Viertel).

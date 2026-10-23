@@ -1,0 +1,83 @@
+#!/bin/bash
+# Validierungsverlust ohne Dropout fuer fertige Checkpoints (auswertung/val_ohne_dropout.py), FF2-Vergleich der
+# Verifikationslaeufe mit Baseline und Seed-Laeufen. Dieselben Validierungsfenster wie im Training.
+# Pruefung im selben Job: zwei HPO-Checkpoints bei B (t025, t081), deren Verlust ohne Dropout im Training geloggt
+# wurde (results.csv: 0.8490 und 0.8667); die Werte hier muessen bis auf etwa 1e-4 uebereinstimmen.
+#
+# Code: /gpfs/project/$USER/ethos-hpo (hpc/deploy.sh ethos-hpo). Daten: vault_tok nur lesend, Kampagnen-
+#   Passwortdatei tok_hpo.pw (wird nicht geloescht). Ausgabe: nur ein Verlustwert je Checkpoint in der .o-Datei.
+# Abschicken:  qsub hpc/pbs/val_ohne_dropout.pbs
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N val_nodrop
+#PBS -q CUDA
+#PBS -l select=1:ncpus=4:mem=48gb:ngpus=1:accelerator_model=a100
+#PBS -l walltime=02:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+CODE=$P/ethos-hpo
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+PASS=$S/.vault/tok_hpo.pw
+MNT=/tmp/$USER/valnd_$JOBTAG
+GC=""
+cleanup() {
+  set +e
+  cd /
+  fusermount -u $MNT 2>/dev/null
+  [ -n "$GC" ] && wait $GC 2>/dev/null
+  rmdir $MNT 2>/dev/null
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $CODE/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=index,name,memory.total,memory.used --format=csv,noheader
+[ -f $CODE/auswertung/val_ohne_dropout.py ] || { echo "auswertung/val_ohne_dropout.py fehlt in $CODE"; exit 1; }
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+[ -f "$PASS" ] || { echo "Passwortdatei fehlt: $PASS"; exit 1; }
+mkdir -p $MNT
+gocryptfs -fg -q -ro -sharedstorage -passfile $PASS $P/vault_tok $MNT &
+GC=$!
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+mountpoint -q $MNT || { echo "Mount von vault_tok fehlgeschlagen (falsches Passwort?)"; exit 1; }
+echo "vault_tok nur lesend eingehaengt (Kampagnen-Passwortdatei bleibt liegen)"
+
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $CODE:/ethos --bind $MNT:/tok --bind $S:/scratch --bind $P/models:/models \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+mkdir -p $TMPDIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+D=/tok/tokenized_datasets/mimic_ed/train
+R=/scratch/runs
+echo "=== Pruefung: HPO-Versuche bei B (1 GPU, geloggt ohne Dropout: t025 0.8490, t081 0.8667)"
+python -m auswertung.val_ohne_dropout --data $D --world-size 1 \
+  --ckpt "t025_B=/scratch/hpo/ff2_asha/t025/*/recent_model.pt" \
+  --ckpt "t081_B=/scratch/hpo/ff2_asha/t081/*/recent_model.pt"
+echo "=== Laeufe mit 4 GPUs"
+python -m auswertung.val_ohne_dropout --data $D --world-size 4 \
+  --ckpt baseline_best=/models/baseline_code/best_model.pt \
+  --ckpt baseline_recent=/models/baseline_code/recent_model.pt \
+  --ckpt seed43_best=$R/seed_43/best_model.pt \
+  --ckpt seed43_recent=$R/seed_43/recent_model.pt \
+  --ckpt seed44_best=$R/seed_44/best_model.pt \
+  --ckpt seed44_nach_resume=$R/seed_44/best_model.nach_resume_148500.pt \
+  --ckpt seed44_recent=$R/seed_44/recent_model.pt
+' || RC=$?
+
+echo "Exit-Code: $RC  Ende: $(date '+%F %T %Z')"
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC
