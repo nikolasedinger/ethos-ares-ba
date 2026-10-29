@@ -303,3 +303,72 @@ seed43, seed44) bei voller Länge. Berichtet werden außerdem die ganzen Lernkur
 
 **Klinischer Vergleich (FF2 c)** wird erst nach dem Ergebnis dieses Vergleichs entschieden (Kosten ≈ 270 GPU-h je
 Checkpoint auf dem Viertel).
+
+## Ergänzung vom 27.10.2026: FF2 (c), klinischer Vergleich
+
+Festgelegt nach dem Ergebnis der Verifikation (die Ergänzung vom 23.10. sieht diese Entscheidung danach vor) und
+**vor** jeder Inferenz mit einem Modell aus der Suche.
+
+**Ergebnis, auf dem die Entscheidung beruht:** Beide Verifikationsläufe sind im Validierungsverlust ohne Dropout
+schlechter als die Baseline (t025 0,8551, t027 ≈ 0,859, Baseline 0,8478; Spannweite der drei Code-Läufe 0,0001).
+Der klinische Vergleich wird trotzdem gerechnet, weil er zeigt, ob sich ein Unterschied im Validierungsverlust
+auch in der AUROC niederschlägt.
+
+**Modell:** t025 (der bessere der beiden Verifikationsläufe), `best_model.pt` nach der ARES-Regel.
+
+**Umfang:** dasselbe feste Viertel wie FF1 (`subset=0.25`, Startwert 42), HM und IA, N = 100; PS und Composite aus
+denselben Läufen. Jobs mit `hpc/pbs/infer.pbs` (`MODEL=verif_t025`, `CKPTS=best`), Ergebniscontainer `vault_res`.
+
+**Vergleich:** AUROC(t025) − AUROC(Baseline, `best_model.pt`) auf denselben Fällen, gepaarter Patienten-Bootstrap
+(2.000 Ziehungen, gleiche Gewichte für beide Modelle, Perzentil-KI). „Klinisch besser“, wenn das 95-%-KI ganz über
+0 liegt, „klinisch schlechter“, wenn es ganz unter 0 liegt, sonst „kein Unterschied nachweisbar“. Primär HM und IA,
+PS und Composite ergänzend. Zusätzlich berichtet: KI mit der Rollout-Streuung beider Läufe (Normalapproximation).
+Umgesetzt als Option `--compare` in `auswertung/ff1.py`.
+
+**Teststärke (vorab, grob):** Beim gepaarten Vergleich `best` gegen `recent` der Baseline lag die halbe Breite des
+Patienten-KI bei etwa 0,013 (HM) und 0,0024 (IA). Kleinere Unterschiede sind auf dem Viertel also nicht sicher
+erkennbar; „kein Unterschied nachweisbar“ heißt deshalb nicht „gleich gut“.
+
+## Ergänzung vom 28.10.2026: Übertragung der Proxy-Rangfolge auf die volle Länge (FF2 b)
+
+Festgelegt nach dem Ergebnis der Verifikation und **vor** jedem Lauf dieser Ergänzung. Anlass: In voller Länge hat
+sich die Rangfolge der Proxy-Suche umgekehrt (Code 0,8478, t025 0,8551, t027 ≈ 0,859; bei B umgekehrt), belegt aber
+nur an drei Konfigurationen. Diese Ergänzung prüft den Befund an mehr Konfigurationen; sie wurde also durch ein
+Ergebnis angeregt, und das wird in der Arbeit so berichtet. Sie ist **keine** weitere Suche nach einer besseren
+Konfiguration: Das Ergebnis der geplanten Suche (keine Konfiguration besser als ARES in voller Länge) bleibt das
+Ergebnis zu FF2.
+
+**Volle Länge** heißt für alle Konfigurationen: 100.000 · 2^20 ≈ 1,05 · 10¹¹ Tokens wie in der Verifikation.
+Iterationen, Aufwärmen (5 %), Cosinus-Abklingen bis zum Ende und Evaluationsabstand (alle 1,57 · 10⁹ Tokens)
+werden über die Tokens je Schritt umgerechnet (2^18: 400.000 Iterationen, 2^19: 200.000, 2^20: 100.000,
+2^21: 50.000). `min_lr` = lr/60, bei konstanter Lernrate `min_lr` = lr. Seed 42 / Datenreihenfolge 0 wie in der
+Suche, `eval_mode_loss=true`, sonst wie die Baseline. Job `hpc/pbs/train_voll.pbs`, Konfigurationen in
+`hpc/voll_konfigurationen.tsv`.
+
+**Läufe:**
+- 10 der 79 Konfigurationen der Proxy-Suche, die noch nicht in voller Länge trainiert wurden, gleichverteilt ohne
+  Zurücklegen mit `numpy.random.default_rng(20261028)` (`hpo/voll_auswahl.py`; die Ziehung nutzt keine Ergebnisse).
+  Gezogen: t001, t005, t008, t011, t012, t040, t046, t051, t057, t078.
+- Die Code-Konfiguration (t081) nach genau diesem Protokoll. Der Baseline-Lauf eignet sich dafür nicht: Er lief bis
+  200.000 Iterationen, sein `best_model.pt` liegt bei 105.000, also nach 5.000 zusätzlichen Iterationen mit
+  minimaler Lernrate. Die Baseline bleibt der Referenzlauf für FF1.
+- Der Paper-Anker (t084: konstante Lernrate 4e-4 nach Aufwärmen, Weight Decay 0,01, β2 0,999).
+- t025 und t027 aus der Verifikation (gleiches Protokoll).
+
+**Zielgröße** je Lauf: Validierungsverlust ohne Dropout von `best_model.pt` nach der ARES-Regel (aus dem Log). Weil
+`best_model.pt` nach dem Verlust auf denselben Validierungsdaten gewählt wird, enthält die Zielgröße ein frühes
+Stoppen; bei Konfigurationen, die überanpassen, misst sie den besten Zwischenstand. Zusätzlich berichtet: der Wert
+am Ende und die ganze Kurve.
+
+**FF2 (b), Hauptauswertung:** Spearman-Korrelation zwischen dem Proxy-Wert in Stufe 0 (für alle vorhanden) und dem
+Wert in voller Länge über alle 14 Konfigurationen mit beiden Werten (t081, t084, t025, t027 und die 10 gezogenen).
+**Ergänzend** dieselbe Korrelation nur über die 10 zufällig gezogenen, weil t025 und t027 wegen ihres Proxy-Werts
+ausgewählt wurden und t081/t084 feste Anker sind. Weitere Stufen der Proxy-Suche nur beschreibend.
+Teststärke vorab: Bei n = 10 ist ρ erst ab etwa 0,65 signifikant (α = 0,05), bei n = 14 ab etwa 0,54.
+
+**FF2 (a) in voller Länge:** nur beschreibend (Verlust gegen jeden Parameter) auf den 13 Konfigurationen im
+Suchraum (ohne Paper-Anker).
+
+**Bessere Konfiguration als ARES:** Liegt eine Konfiguration in voller Länge unter t081, wird das nur beschreibend
+berichtet (Unterschied, Rundung der Werte auf 4 Stellen, nur ein Seed); eine Verbesserung von ARES wird daraus nicht
+abgeleitet, und es folgen weder weitere Suche noch klinischer Vergleich.

@@ -1,0 +1,123 @@
+#!/bin/bash
+# Training in voller Laenge fuer eine Konfiguration aus hpc/voll_konfigurationen.tsv (Uebertragung der
+# Proxy-Rangfolge, FF2 b; docs/festlegungen_ff1_ff2.md, Ergaenzung vom 28.10.2026). Volle Laenge = dieselbe Tokenzahl wie die
+# Verifikation, 100.000 x 2^20 = 1,05e11 Tokens; Iterationen, Aufwaermen (5 %), Abklingen (Cosinus bis zum Ende)
+# und Evaluationsabstand (alle 1,57e9 Tokens) werden ueber die Tokens je Schritt umgerechnet:
+#   2^18 -> 400.000 Iterationen, Aufwaermen 20.000, Evaluation alle 6.000
+#   2^19 -> 200.000 / 10.000 / 3.000      2^20 -> 100.000 / 5.000 / 1.500      2^21 -> 50.000 / 2.500 / 750
+# min_lr = lr/60 (ARES-Verhaeltnis), bei konstanter Lernrate (Paper-Anker) min_lr = lr. Sonst wie die Baseline:
+# 6/12/768, Kontext 2048, Mikro-Batch 32, beta1 0.9, Clipping 1.0, val_size 6, Seed 42 / Datenreihenfolge 0,
+# eval_mode_loss=true (Verlust ohne Dropout im Log). best_model.pt nach ARES-Regel.
+#
+# Code: /gpfs/project/$USER/ethos-hpo. Daten: vault_tok nur lesend, Kampagnen-Passwortdatei tok_hpo.pw.
+# Checkpoints auf Scratch unter runs/voll_<CONF>.
+# Abschicken:  qsub -N v_t001 -v CONF=t001 hpc/pbs/train_voll.pbs
+# Fortsetzen nach Abbruch: zusaetzlich RESUME=1 (best_model.pt wird vorher gesichert, siehe train_verif.pbs).
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N voll
+#PBS -q CUDA
+#PBS -l select=1:ncpus=16:mem=128gb:ngpus=4:accelerator_model=a100
+#PBS -l walltime=30:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+CODE=$P/ethos-hpo
+TSV=$CODE/hpc/voll_konfigurationen.tsv
+CONF=${CONF:?CONF fehlt, z. B. -v CONF=t001}
+ROW=$(awk -F'\t' -v c="$CONF" '$1==c {print $2, $3, $4, $5, $6, $7}' $TSV)
+[ -n "$ROW" ] || { echo "Konfiguration $CONF nicht in $TSV"; exit 1; }
+read -r LR WD DO TPS B2 CONST <<< "$ROW"
+case "$TPS" in 262144|524288|1048576|2097152) ;; *) echo "Unerwartete Tokens je Schritt: $TPS"; exit 1 ;; esac
+GA=$(( TPS / 65536 ))
+MAXIT=$(( 100000 * 1048576 / TPS ))
+WARM=$(( 5000 * 1048576 / TPS ))
+EVAL=$(( 1500 * 1048576 / TPS ))
+if [ "$CONST" = 1 ]; then MINLR=$LR; else MINLR=$(awk -v l="$LR" 'BEGIN { printf "%.6g", l / 60 }'); fi
+NAME=voll_$CONF
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+RUN=$S/runs/$NAME
+PASS=$S/.vault/tok_hpo.pw
+MNT=/tmp/$USER/voll_$JOBTAG
+GC=""; SMI=""
+cleanup() {
+  set +e
+  [ -n "$SMI" ] && kill $SMI 2>/dev/null
+  cd /
+  fusermount -u $MNT 2>/dev/null
+  [ -n "$GC" ] && wait $GC 2>/dev/null
+  rmdir $MNT 2>/dev/null
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $CODE/COMMIT 2>/dev/null || echo unbekannt)  Lauf: $NAME"
+echo "lr $LR min_lr $MINLR wd $WD dropout $DO beta2 $B2 Tokens/Schritt $TPS (grad_accum $GA)"
+echo "Iterationen $MAXIT, Aufwaermen $WARM, Evaluation alle $EVAL"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')  Resume: ${RESUME:-0}"
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=index,name,memory.total,memory.used --format=csv,noheader
+grep -q "eval_mode_loss" $CODE/src/ethos/train/run_training.py || { echo "Code in $CODE ohne Patch"; exit 1; }
+
+EXTRA=""
+if [ "${RESUME:-0}" = 1 ]; then
+  [ -f $RUN/recent_model.pt ] || { echo "Kein recent_model.pt in $RUN, Resume nicht moeglich"; exit 1; }
+  [ -f $RUN/best_model.pt ] && cp -p $RUN/best_model.pt $RUN/best_model.vor_resume_$JOBTAG.pt
+  EXTRA="resume=true resume_skip_data=true"
+elif [ -e $RUN/recent_model.pt ]; then
+  echo "Abbruch: $RUN enthaelt schon einen Lauf. Fortsetzen mit -v RESUME=1 oder Ordner umbenennen."; exit 1
+fi
+mkdir -p $RUN
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+[ -f "$PASS" ] || { echo "Passwortdatei fehlt: $PASS"; exit 1; }
+mkdir -p $MNT
+gocryptfs -fg -q -ro -sharedstorage -passfile $PASS $P/vault_tok $MNT &
+GC=$!
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+mountpoint -q $MNT || { echo "Mount von vault_tok fehlgeschlagen (falsches Passwort?)"; exit 1; }
+echo "vault_tok nur lesend eingehaengt (Kampagnen-Passwortdatei bleibt liegen)"
+
+GPULOG=$RUN/gpu_$JOBTAG.csv
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=timestamp,index,memory.used,utilization.gpu \
+  --format=csv,noheader,nounits -l 60 > "$GPULOG" &
+SMI=$!
+
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $CODE:/ethos --bind $MNT:/tok --bind $S:/scratch \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TORCHINDUCTOR_CACHE_DIR=/scratch/torchinductor_cache
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+export TRITON_CACHE_DIR=/scratch/triton_cache
+export OMP_NUM_THREADS=4
+mkdir -p $TMPDIR $TRITON_CACHE_DIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
+echo "torch $(python -c "import torch; print(torch.__version__)"), sichtbare GPUs: $NGPU"
+[ $(( '"$GA"' % NGPU )) = 0 ] || { echo "Abbruch: grad_accum '"$GA"' nicht durch $NGPU GPUs teilbar"; exit 1; }
+ARGS="data_fp=/tok/tokenized_datasets/mimic_ed/train val_size=6 \
+  batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout='"$DO"' \
+  lr='"$LR"' min_lr='"$MINLR"' weight_decay='"$WD"' beta1=0.9 beta2='"$B2"' grad_clip=1.0 \
+  log_interval=10 eval_interval='"$EVAL"' gradient_accumulation_steps='"$GA"' \
+  warmup_iters='"$WARM"' max_iters='"$MAXIT"' lr_decay_iters='"$MAXIT"' \
+  seed=42 data_seed=0 eval_mode_loss=true wandb_log=false out_dir=/scratch/runs/'"$NAME"' '"$EXTRA"' \
+  hydra.run.dir=/scratch/runs/'"$NAME"'/hydra_'"$JOBTAG"'"
+echo "Argumente: $ARGS" | tr -s " "
+torchrun --no_python --standalone --nproc_per_node=$NGPU ethos_train $ARGS
+' || RC=$?
+
+echo "Exit-Code Training: $RC  Ende: $(date '+%F %T %Z')"
+ls -la --time-style=full-iso $RUN/*.pt 2>/dev/null || true
+awk -F', ' '{ if ($3+0 > m) m = $3+0; u += $4; n++ }
+  END { if (n) printf "GPU-Speicher max: %d MiB, mittlere Auslastung (alle GPUs): %.0f %% (%d Messpunkte)\n", m, u/n, n }' "$GPULOG" || true
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC

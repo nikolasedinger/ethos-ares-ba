@@ -17,6 +17,8 @@
 #   JOBSEL  Auswahl, falls ein Ergebnisordner mehrere Jobordner hat, z. B.
 #           JOBSEL=hospital_mortality/best_subset0.25=23800001_hpc_batch (mehrere mit + trennen)
 #   FORCE   1 = trotz wartender Inferenzjobs starten
+#   COMPARE FF2 (c): weiteres Modell gepaart gegen die Baseline, z. B. COMPARE=verif_t025 (Ergebnisse unter
+#           inference/<Aufgabe>/verif_t025_best_subset0.25 in vault_res)
 # Abschicken (CPU-Job, ohne -q):  qsub -v KEEPPW=1 hpc/pbs/auswertung.pbs
 # Nie "set -x" in Skripten mit Passwortdatei verwenden.
 #PBS -N auswertung
@@ -106,6 +108,7 @@ PWDEL=1
 
 ARGS="$SEEDARG"
 [ "${INCOMPLETE:-0}" = 1 ] && ARGS="$ARGS --allow-incomplete"
+[ -n "${COMPARE:-}" ] && ARGS="$ARGS --compare $COMPARE"
 if [ -n "${JOBSEL:-}" ]; then
   for j in $(echo "$JOBSEL" | tr "+" " "); do ARGS="$ARGS --job $j"; done
 fi

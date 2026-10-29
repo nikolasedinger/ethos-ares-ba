@@ -13,6 +13,8 @@
 #           Ergebnisse unter inference/<Aufgabe>/<Checkpoint>...). Fuer die Seed-Studie z. B. MODEL=seed_43:
 #           Checkpoints aus Scratch runs/seed_43, Ergebnisse unter inference/<Aufgabe>/seed_43_<Checkpoint>...
 #           Seed-Studie (Festlegung 15.10.): -v MODEL=seed_43,TASKS=hospital_mortality:icu_admission,SUBSET=0.0625
+#           FF2 (c) (Festlegung 27.10.): MODEL=verif_t025, Checkpoints aus Scratch runs/verif_t025, Ergebnisse unter
+#           inference/<Aufgabe>/verif_t025_<Checkpoint>...
 #   RESV    Ergebniscontainer (Standard vault_res). Jeder Container hat eine eigene Sperre, Jobs mit verschiedenen
 #           Containern koennen also gleichzeitig laufen.
 #   KEEPPW  1 = Kampagnen-Passwortdateien benutzen und NICHT loeschen: tok_hpo.pw fuer vault_tok und
@@ -81,7 +83,7 @@ cleanup() {  # laeuft bei jedem Ende; set +e, damit ein Fehler hier nicht das Au
   [ $LOCKED = 1 ] && rm -rf $LOCK
 }
 trap cleanup EXIT
-case "$MODEL" in baseline_code|seed_[0-9]*) ;; *) echo "Unbekanntes MODEL: $MODEL"; exit 1 ;; esac
+case "$MODEL" in baseline_code|seed_[0-9]*|verif_t[0-9]*) ;; *) echo "Unbekanntes MODEL: $MODEL"; exit 1 ;; esac
 echo "Code-Stand: $(cat $P/ethos-ares/COMMIT 2>/dev/null || echo unbekannt)"
 echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
 echo "Modell: $MODEL  Container: $RESV  Aufgaben: $TASKS  Checkpoints: $CKPTS  Umfang: $LABEL  Rollouts: $REP  Chunk: $CHUNK"

@@ -326,6 +326,24 @@ def bewerte(ep: str, d: dict, f: float, v_seed: float | None, v_seed_hi: float |
 
 # ---------------------------------------------------------------------------------------------- Hauptteil
 
+def paired(tab_a: dict, tab_b: dict, d_a: dict, d_b: dict, key: str, b_patient: int) -> dict:
+    """Differenz AUROC(a) - AUROC(b) auf den gemeinsamen Faellen, gepaarter Patienten-Bootstrap (gleiche Gewichte
+    fuer beide), zusaetzlich ein KI mit der Rollout-Streuung beider Laeufe (Normalapproximation)."""
+    common = np.intersect1d(tab_a["data_idx"], tab_b["data_idx"])
+    t1, t2 = subset_table(tab_a, common), subset_table(tab_b, common)
+    bp = boot_patients([t1, t2], b_patient, rng_for(key, "paired"))
+    d = bp[:, 0] - bp[:, 1]
+    th1, th2 = auroc(*risk(t1)[1:]), auroc(*risk(t2)[1:])
+    v_mc = d_a["rollout_bootstrap"]["v_mc"] + d_b["rollout_bootstrap"]["v_mc"]
+    se_tot = math.sqrt(d.var(ddof=1) + v_mc)
+    return {
+        "differenz": th1 - th2, "faelle": int(len(common)),
+        "patienten_bootstrap_ki95": [pct(d, 2.5), pct(d, 97.5)],
+        "se_patienten": float(d.std(ddof=1)), "v_mc_beide": v_mc,
+        "ki95_mit_rollout_streuung": [th1 - th2 - 1.96 * se_tot, th1 - th2 + 1.96 * se_tot],
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--res", type=Path, required=True, help="vault_res (eingehaengt)")
@@ -341,6 +359,8 @@ def main(argv=None):
     ap.add_argument("--job", action="append", default=[],
                     help="[Aufgabe/]Ordner=JOBTAG, z. B. hospital_mortality/best_subset0.25=23800001_hpc_batch")
     ap.add_argument("--allow-incomplete", action="store_true", help="unvollstaendige Laeufe trotzdem auswerten")
+    ap.add_argument("--compare", default=None,
+                    help="FF2 (c): weiteres Modell (z. B. verif_t025), gepaart gegen die Baseline (primaerer Checkpoint)")
     ap.add_argument("--b-patient", type=int, default=B_PATIENT)
     ap.add_argument("--b-case", type=int, default=B_CASE)
     ap.add_argument("--b-mc", type=int, default=B_MC)
@@ -372,6 +392,7 @@ def main(argv=None):
     for task in a.tasks.split(":"):
         prim = get(a.res, task, a.primary, a.subset)
         sec = get(a.res, task, a.secondary, a.subset)
+        cmp_run = get(a.res, task, f"{a.compare}_{a.primary}", a.subset) if a.compare else None
         seeds = []
         if a.res_seed is not None:
             for s in a.seeds.split(":"):
@@ -424,19 +445,18 @@ def main(argv=None):
 
             # Zweitauswertung: Unterschied primaer - sekundaer, gepaart auf denselben Faellen
             if a.primary in tabs and a.secondary in tabs:
-                common = np.intersect1d(tabs[a.primary]["data_idx"], tabs[a.secondary]["data_idx"])
-                t1, t2 = subset_table(tabs[a.primary], common), subset_table(tabs[a.secondary], common)
-                bp = boot_patients([t1, t2], a.b_patient, rng_for(ep, "paired"))
-                d = bp[:, 0] - bp[:, 1]
-                th1, th2 = auroc(*risk(t1)[1:]), auroc(*risk(t2)[1:])
-                v_mc = E[a.primary]["rollout_bootstrap"]["v_mc"] + E[a.secondary]["rollout_bootstrap"]["v_mc"]
-                se_tot = math.sqrt(d.var(ddof=1) + v_mc)
-                E["vergleich"] = {
-                    "differenz": th1 - th2, "faelle": int(len(common)),
-                    "patienten_bootstrap_ki95": [pct(d, 2.5), pct(d, 97.5)],
-                    "se_patienten": float(d.std(ddof=1)), "v_mc_beide": v_mc,
-                    "ki95_mit_rollout_streuung": [th1 - th2 - 1.96 * se_tot, th1 - th2 + 1.96 * se_tot],
-                }
+                E["vergleich"] = paired(tabs[a.primary], tabs[a.secondary], E[a.primary], E[a.secondary],
+                                        ep, a.b_patient)
+
+            # FF2 (c): weiteres Modell gegen die Baseline, gepaart auf denselben Faellen (Festlegung 27.10.2026)
+            if cmp_run is not None and a.primary in tabs:
+                tc = case_table(cmp_run[0], ep)
+                dc = describe(tc, f"{ep}/{a.compare}", **B)
+                v = paired(tc, tabs[a.primary], dc, E[a.primary], f"{ep}/{a.compare}", a.b_patient)
+                lo, hi = v["patienten_bootstrap_ki95"]
+                v["urteil"] = ("klinisch besser" if lo > 0 else "klinisch schlechter" if hi < 0
+                               else "kein Unterschied nachweisbar")
+                E["ff2c"] = {"modell": a.compare, "kennzahlen": dc, "gegen_baseline": v}
             report["endpunkte"][ep] = E
 
     urteile = [report["endpunkte"].get(ep, {}).get("kriterium", {}).get("urteil") or "nicht ausgewertet"
@@ -494,6 +514,15 @@ def bericht(r: dict, prim: str, sec: str) -> str:
             L.append(f"  {prim} - {sec}: {v['differenz']:+.4f}, Patienten-KI [{v['patienten_bootstrap_ki95'][0]:+.4f}; "
                      f"{v['patienten_bootstrap_ki95'][1]:+.4f}], mit Rollout-Streuung "
                      f"[{v['ki95_mit_rollout_streuung'][0]:+.4f}; {v['ki95_mit_rollout_streuung'][1]:+.4f}]")
+        if "ff2c" in E:
+            c, v = E["ff2c"], E["ff2c"]["gegen_baseline"]
+            d = c["kennzahlen"]
+            L.append(f"  FF2 (c) {c['modell']}: AUROC {d['auroc']:.4f}, Patienten-KI [{d['patienten_bootstrap']['ki95'][0]:.4f}; "
+                     f"{d['patienten_bootstrap']['ki95'][1]:.4f}], SD_MC {d['rollout_bootstrap']['sd_mc']:.4f}")
+            L.append(f"  FF2 (c) {c['modell']} - Baseline ({prim}): {v['differenz']:+.4f}, Patienten-KI "
+                     f"[{v['patienten_bootstrap_ki95'][0]:+.4f}; {v['patienten_bootstrap_ki95'][1]:+.4f}], mit Rollout-"
+                     f"Streuung [{v['ki95_mit_rollout_streuung'][0]:+.4f}; {v['ki95_mit_rollout_streuung'][1]:+.4f}] "
+                     f"-> {v['urteil']}")
     L += ["", f"FF1: {r['ff1']}"]
     if r["hinweise"]:
         L += ["", "Hinweise:"] + [f"  {h}" for h in r["hinweise"]]

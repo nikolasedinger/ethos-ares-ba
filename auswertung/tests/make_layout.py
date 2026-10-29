@@ -22,6 +22,8 @@ for task in ("hospital_mortality", "icu_admission"):
     put(root / "res", task, "recent", 0.002, "23574946_hpc_batch", 2)  # Kostenmessung, darf nicht stoeren
     if variant == "twojobs" and task == "hospital_mortality":
         put(root / "res", task, "best", 0.25, "23799999_hpc_batch", 1)
+    if variant == "ff2c":
+        put(root / "res", task, "verif_t025_best", 0.25, "23900001_hpc_batch", 25)
     for s in (43, 44):
         put(root / "res_seed", task, f"seed_{s}_best", 0.0625, f"2381000{s}_hpc_batch", s)
 print("ok", root)
