@@ -1,0 +1,77 @@
+#!/bin/bash
+# Kontextlaenge (FF2 a): Verlust ohne Dropout der drei t081-Laeufe (Kontext 1024, 2048, 4096) auf denselben
+# Zieltokens (auswertung/kontext_eval.py; docs/festlegungen_ff1_ff2.md, Ergaenzung vom 02.11.2026).
+#
+# Code: /gpfs/project/$USER/ethos-hpo. Daten: vault_tok nur lesend, Kampagnen-Passwortdatei tok_hpo.pw (bleibt
+#   liegen). Ausgabe: nur Aggregate in der .o-Datei und in /gpfs/project/$USER/auswertung/kontext_<Job>/.
+# Abschicken (erst wenn beide Laeufe fertig sind):  qsub hpc/pbs/kontext_eval.pbs
+# Nie "set -x" in Skripten mit Passwortdatei verwenden.
+#PBS -N kontext_eval
+#PBS -q CUDA
+#PBS -l select=1:ncpus=4:mem=48gb:ngpus=1:accelerator_model=a100
+#PBS -l walltime=02:00:00
+#PBS -A MLMeD_IPA
+#PBS -j oe
+set -euo pipefail
+umask 077
+P=/gpfs/project/$USER
+S=/gpfs/scratch/$USER
+CODE=$P/ethos-hpo
+JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
+PASS=$S/.vault/tok_hpo.pw
+MNT=/tmp/$USER/kontext_$JOBTAG
+OUT=$P/auswertung/kontext_$JOBTAG
+GC=""
+cleanup() {
+  set +e
+  cd /
+  fusermount -u $MNT 2>/dev/null
+  [ -n "$GC" ] && wait $GC 2>/dev/null
+  rmdir $MNT 2>/dev/null
+}
+trap cleanup EXIT
+echo "Code-Stand: $(cat $CODE/COMMIT 2>/dev/null || echo unbekannt)"
+echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')"
+nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=index,name,memory.total,memory.used --format=csv,noheader
+[ -f $CODE/auswertung/kontext_eval.py ] || { echo "auswertung/kontext_eval.py fehlt in $CODE"; exit 1; }
+for c in voll_t081 voll_t081_ctx1024 voll_t081_ctx4096; do
+  [ -f $S/runs/$c/best_model.pt ] || { echo "Fehlt: $S/runs/$c/best_model.pt"; exit 1; }
+done
+mkdir -p $OUT
+
+module load gocryptfs/1.7.1 apptainer/1.2.5
+[ -f "$PASS" ] || { echo "Passwortdatei fehlt: $PASS"; exit 1; }
+mkdir -p $MNT
+gocryptfs -fg -q -ro -sharedstorage -passfile $PASS $P/vault_tok $MNT &
+GC=$!
+for i in $(seq 100); do
+  mountpoint -q $MNT && break
+  kill -0 $GC 2>/dev/null || break
+  sleep 0.2
+done
+mountpoint -q $MNT || { echo "Mount von vault_tok fehlgeschlagen (falsches Passwort?)"; exit 1; }
+echo "vault_tok nur lesend eingehaengt (Kampagnen-Passwortdatei bleibt liegen)"
+
+RC=0
+apptainer exec --contain --nv --writable-tmpfs \
+  --bind $CODE:/ethos --bind $MNT:/tok --bind $S:/scratch --bind $OUT:/out \
+  $P/containers/ethos.sif \
+  bash -c '
+set -e
+export PATH=$HOME/.local/bin:$PATH
+export TZ=Europe/Berlin
+export TMPDIR=/scratch/tmp/'"$JOBTAG"'
+mkdir -p $TMPDIR
+trap "rm -rf $TMPDIR" EXIT
+cd /ethos && pip install --no-deps --no-index --no-build-isolation --user -e . 1>/dev/null
+python -m auswertung.kontext_eval --data /tok/tokenized_datasets/mimic_ed/train \
+  --ckpt ctx1024=/scratch/runs/voll_t081_ctx1024/best_model.pt \
+  --ckpt ctx2048=/scratch/runs/voll_t081/best_model.pt \
+  --ckpt ctx4096=/scratch/runs/voll_t081_ctx4096/best_model.pt \
+  --out /out/ergebnis.json
+' || RC=$?
+
+echo "Exit-Code: $RC  Ende: $(date '+%F %T %Z')"
+echo "Ergebnis (nur Aggregate): $OUT"
+qstat -f "${PBS_JOBID:-x}" 2>/dev/null | grep resources_used || true
+exit $RC

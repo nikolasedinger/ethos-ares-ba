@@ -12,6 +12,9 @@
 # Code: /gpfs/project/$USER/ethos-hpo. Daten: vault_tok nur lesend, Kampagnen-Passwortdatei tok_hpo.pw.
 # Checkpoints auf Scratch unter runs/voll_<CONF>.
 # Abschicken:  qsub -N v_t001 -v CONF=t001 hpc/pbs/train_voll.pbs
+# Kontextlaenge (Ergaenzung vom 02.11.2026): zusaetzlich CTX=1024|4096 und Mikro-Batch MB (Voreinstellung
+#   CTX=2048, MB=32 wie bisher). Tokens je Schritt bleiben gleich, grad_accum = Tokens/Schritt / (MB * CTX).
+#   Ordner runs/voll_<CONF>_ctx<CTX>. Beispiel: qsub -N v_t081c4k -v CONF=t081,CTX=4096,MB=16 hpc/pbs/train_voll.pbs
 # Fortsetzen nach Abbruch: zusaetzlich RESUME=1 (best_model.pt wird vorher gesichert, siehe train_verif.pbs).
 # Nie "set -x" in Skripten mit Passwortdatei verwenden.
 #PBS -N voll
@@ -31,12 +34,18 @@ ROW=$(awk -F'\t' -v c="$CONF" '$1==c {print $2, $3, $4, $5, $6, $7}' $TSV)
 [ -n "$ROW" ] || { echo "Konfiguration $CONF nicht in $TSV"; exit 1; }
 read -r LR WD DO TPS B2 CONST <<< "$ROW"
 case "$TPS" in 262144|524288|1048576|2097152) ;; *) echo "Unerwartete Tokens je Schritt: $TPS"; exit 1 ;; esac
-GA=$(( TPS / 65536 ))
+CTX=${CTX:-2048}
+MB=${MB:-32}
+case "$CTX" in 1024|2048|4096) ;; *) echo "Unerwartete Kontextlaenge: $CTX"; exit 1 ;; esac
+case "$MB" in 8|16|32) ;; *) echo "Unerwarteter Mikro-Batch: $MB"; exit 1 ;; esac
+[ $(( TPS % (MB * CTX) )) = 0 ] || { echo "Tokens/Schritt $TPS nicht durch MB*CTX teilbar"; exit 1; }
+GA=$(( TPS / (MB * CTX) ))
 MAXIT=$(( 100000 * 1048576 / TPS ))
 WARM=$(( 5000 * 1048576 / TPS ))
 EVAL=$(( 1500 * 1048576 / TPS ))
 if [ "$CONST" = 1 ]; then MINLR=$LR; else MINLR=$(awk -v l="$LR" 'BEGIN { printf "%.6g", l / 60 }'); fi
 NAME=voll_$CONF
+[ "$CTX" = 2048 ] || NAME=voll_${CONF}_ctx$CTX
 JOBTAG=${PBS_JOBID:-manuell}; JOBTAG=${JOBTAG//[^A-Za-z0-9]/_}
 RUN=$S/runs/$NAME
 PASS=$S/.vault/tok_hpo.pw
@@ -54,6 +63,7 @@ trap cleanup EXIT
 echo "Code-Stand: $(cat $CODE/COMMIT 2>/dev/null || echo unbekannt)  Lauf: $NAME"
 echo "lr $LR min_lr $MINLR wd $WD dropout $DO beta2 $B2 Tokens/Schritt $TPS (grad_accum $GA)"
 echo "Iterationen $MAXIT, Aufwaermen $WARM, Evaluation alle $EVAL"
+echo "Kontextlaenge $CTX, Mikro-Batch $MB"
 echo "Knoten: $(hostname)  Start: $(date '+%F %T %Z')  Resume: ${RESUME:-0}"
 nvidia-smi --id="${CUDA_VISIBLE_DEVICES:-0}" --query-gpu=index,name,memory.total,memory.used --format=csv,noheader
 grep -q "eval_mode_loss" $CODE/src/ethos/train/run_training.py || { echo "Code in $CODE ohne Patch"; exit 1; }
@@ -105,7 +115,7 @@ NGPU=$(python -c "import torch; print(torch.cuda.device_count())")
 echo "torch $(python -c "import torch; print(torch.__version__)"), sichtbare GPUs: $NGPU"
 [ $(( '"$GA"' % NGPU )) = 0 ] || { echo "Abbruch: grad_accum '"$GA"' nicht durch $NGPU GPUs teilbar"; exit 1; }
 ARGS="data_fp=/tok/tokenized_datasets/mimic_ed/train val_size=6 \
-  batch_size=32 n_positions=2048 n_layer=6 n_head=12 n_embd=768 dropout='"$DO"' \
+  batch_size='"$MB"' n_positions='"$CTX"' n_layer=6 n_head=12 n_embd=768 dropout='"$DO"' \
   lr='"$LR"' min_lr='"$MINLR"' weight_decay='"$WD"' beta1=0.9 beta2='"$B2"' grad_clip=1.0 \
   log_interval=10 eval_interval='"$EVAL"' gradient_accumulation_steps='"$GA"' \
   warmup_iters='"$WARM"' max_iters='"$MAXIT"' lr_decay_iters='"$MAXIT"' \

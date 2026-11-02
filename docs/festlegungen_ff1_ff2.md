@@ -372,3 +372,44 @@ Suchraum (ohne Paper-Anker).
 **Bessere Konfiguration als ARES:** Liegt eine Konfiguration in voller Länge unter t081, wird das nur beschreibend
 berichtet (Unterschied, Rundung der Werte auf 4 Stellen, nur ein Seed); eine Verbesserung von ARES wird daraus nicht
 abgeleitet, und es folgen weder weitere Suche noch klinischer Vergleich.
+
+## Ergänzung vom 02.11.2026: Kontextlänge (FF2 a)
+
+Festgelegt **vor** jedem Lauf dieser Ergänzung, aber nach den Ergebnissen von FF2 (b) und FF2 (c). Anlass: Die
+Festlegung des Suchraums (12.10.) sieht die Kontextlänge als getrennte Studie vor („Kontextlänge 1024/2048/4096 mit
+der besten Konfiguration, Auswertung bei gleichen Zielpositionen oder klinisch“), und FF2 (a) nennt sie ausdrücklich.
+Die Studie ist bisher nicht gelaufen und wird hiermit nachgeholt; das wird in der Arbeit so berichtet.
+
+**Konfiguration:** t081 (Code-Konfiguration), die beste Konfiguration in voller Länge (0,8482; t040 0,8483). Damit
+prüft die Studie, ob die ARES-Wahl 2048 bei sonst unveränderter Konfiguration robust ist.
+
+**Läufe:** Kontextlänge 1024 und 4096 nach dem Protokoll vom 28.10. (1,05 · 10¹¹ Tokens, 2^20 Tokens je Schritt,
+100.000 Iterationen, Aufwärmen 5.000, Cosinus bis 100.000, `min_lr` = lr/60, Seed 42 / Datenreihenfolge 0,
+Evaluation alle 1.500 Iterationen, `eval_mode_loss=true`). Mikro-Batch 32 bei 1024 (grad_accum 32), 16 bei 4096
+(grad_accum 16), damit die Tokens je Schritt gleich bleiben und der Speicher auf 40-GB-Karten reicht; der Mikro-Batch
+ändert nur die Aufteilung der Gradientenakkumulation. Kontext 2048 ist der vorhandene Lauf `voll_t081`. Die
+Positionseinbettungen ändern die Parameterzahl (1024 × 768 ≈ 0,79 Mio., 2048: 1,57 Mio., 4096: 3,15 Mio.; übrige
+Parameter 45,97 Mio.); das wird berichtet, nicht ausgeglichen. Job `hpc/pbs/train_voll.pbs` mit `CTX` und `MB`.
+
+**Checkpoint:** `best_model.pt` nach der ARES-Regel (eigener Validierungsverlust mit Dropout).
+
+**Zielgröße:** Verlust ohne Dropout auf denselben Zieltokens (`auswertung/kontext_eval.py`): alle Tokens des
+Validierungsteils, die für keines der drei Modelle Trainingsziel waren, in Blöcken zu 256 Tokens; je Block und Modell
+ein Fenster, das mit dem Block endet und die volle Fensterlänge des Modells nutzt (Patientenkontext am Fensteranfang
+wie im Training); gewertet werden nur die 256 Zielpositionen. Jedes Ziel sieht damit fast die volle Kontextlänge des
+Modells. Der im Training geloggte Validierungsverlust ist zwischen Kontextlängen nicht vergleichbar (anderer mittlerer
+Kontext je Position, andere Fenster) und wird nur beschreibend berichtet.
+
+**Zusätzlich beschreibend:** derselbe Verlust nach Länge der eigenen Patientenhistorie des Ziels (Tokens seit Beginn
+der Timeline des Patienten: unter 512, 512–1.024, 1.024–2.048, 2.048–4.096, ab 4.096). Begründung: Eine Timeline hat
+im Mittel ≈ 1.260 Tokens (Tab. S6: 360.992.947 Tokens / 285.620 Timelines); für viele Ziele bringt längerer Kontext
+vor allem Tokens anderer Patienten.
+
+**Urteil:** nur beschreibend, ein Seed je Kontextlänge. Unterschiede in der Größenordnung der Seed-Streuung der
+Code-Konfiguration (Spannweite 0,0001 bei drei Läufen) und des Evaluationsrauschens werden nicht interpretiert. Keine
+klinische Auswertung (≈ 270 GPU-h je Modell); die Wirkung der Kontextlänge auf die Inferenz (gleitendes Fenster
+während der Rollouts) bleibt offen und wird als Grenze genannt. Keine weiteren Kontextlängen, keine Kombination mit
+anderen Hyperparametern, keine weitere Suche.
+
+**Kosten:** grob 2 × 55–85 GPU-h (eigene Schätzung: 1024 etwas schneller, 4096 etwa 1,3-mal langsamer als 2048)
+plus unter 1 GPU-h für die Auswertung.
