@@ -42,8 +42,8 @@ def stil():
     # matplotlib fehlerhaft als TrueType eingebettet, deshalb nicht verwendet.
     plt.rcParams.update({
         "font.family": "serif", "font.serif": ["STIXGeneral", "DejaVu Serif"],
-        "mathtext.fontset": "stix", "font.size": 9.5, "axes.titlesize": 9.5, "axes.labelsize": 9.5,
-        "legend.fontsize": 8.5, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
+        "mathtext.fontset": "stix", "font.size": 10.5, "axes.titlesize": 10.5, "axes.labelsize": 10.5,
+        "legend.fontsize": 9.5, "xtick.labelsize": 9.5, "ytick.labelsize": 9.5,
         "axes.spines.top": False, "axes.spines.right": False, "axes.linewidth": 0.6,
         "axes.edgecolor": INK2, "xtick.color": INK2, "ytick.color": INK2, "axes.labelcolor": INK,
         "xtick.major.width": 0.6, "ytick.major.width": 0.6, "pdf.fonttype": 42,
@@ -183,11 +183,11 @@ def abb_hpo_kurven(e, out):
     stufen = [1.11e9, 3.33e9, 1.0e10, 3.0e10]
     fig, ax = plt.subplots(figsize=(W, 3.3))
     for k, pts in C.items():
-        if R[k]["kind"] == "asha" and k not in ("t025", "t030"):
+        if R[k]["kind"] == "asha" and k not in ("t025", "t027", "t030"):
             ax.plot([p[0] for p in pts[1:]], [p[1] for p in pts[1:]], color=GRAU, lw=0.55, alpha=0.8, zorder=1)
     hervor = [("t081", BLAU, "-", "Code (t081)"), ("t082", BLAU, ":", None), ("t083", BLAU, ":", None),
               ("t084", AQUA, "-", "Paper (t084)"), ("t025", ORANGE, "-", "t025 (beste bei $B$)"),
-              ("t030", INK2, "--", "t030 (beste in Stufe 1)")]
+              ("t027", ORANGE, "--", "t027 (zweitbeste bei $B$)"), ("t030", INK2, "-.", "t030 (beste in Stufe 1)")]
     for k, col, ls, lab in hervor:
         pts = C[k][1:]
         ax.plot([p[0] for p in pts], [p[1] for p in pts], color=col, ls=ls, lw=1.3 if lab else 0.9, label=lab, zorder=3)
@@ -249,6 +249,41 @@ def abb_hpo_stufe0(e, out):
                   frameon=False, fontsize=7.5, loc="upper right", handletextpad=0.2, borderaxespad=0.1)
     fig.tight_layout(w_pad=0.6)
     speichern(fig, out, "hpo_stufe0_parameter")
+
+
+def abb_umkehr(e, out, V):
+    """Gleiche Konfigurationen im Proxy (bis B) und in voller Länge: Umkehr der Rangfolge."""
+    C = lies_curves(e)
+    laeufe = [("t081", BLAU, "-", "Code (t081)"), ("t084", AQUA, "-", "Paper (t084)"),
+              ("t025", ORANGE, "-", "t025"), ("t027", ORANGE, "--", "t027")]
+    fig, axs = plt.subplots(1, 2, figsize=(W, 3.0), sharey=True, gridspec_kw={"width_ratios": [1, 1.5]})
+    for k, col, ls, lab in laeufe:
+        pts = C[k][1:]
+        axs[0].plot([p[0] / 1e9 for p in pts], [p[1] for p in pts], color=col, ls=ls, lw=1.4, label=lab)
+        axs[0].annotate(de(pts[-1][1], 4), (pts[-1][0] / 1e9, pts[-1][1]), xytext=(4, 0), textcoords="offset points",
+                        fontsize=8.5, color=col, va="center")
+        d = V[k]
+        x = [st * d["tps"] / 1e9 for st in sorted(d["ohne"])]
+        y = [d["ohne"][st] for st in sorted(d["ohne"])]
+        axs[1].plot(x, y, color=col, ls=ls, lw=1.4)
+        axs[1].scatter([d["best"] * d["tps"] / 1e9], [d["ziel"]], s=20, color=col, edgecolor="white", linewidth=1, zorder=3)
+        off = {"t025": (-2, -12), "t027": (-6, 11), "t081": (7, -3), "t084": (7, 3)}[k]
+        axs[1].annotate(de(d["ziel"], 4), (d["best"] * d["tps"] / 1e9, d["ziel"]), xytext=off,
+                        textcoords="offset points", fontsize=8.5, color=col, va="center", zorder=5,
+                        bbox=dict(fc="white", ec="none", pad=0.6, alpha=0.9))
+    axs[0].set_title("Proxy-Suche bis $B = 3\\cdot10^{10}$ Tokens")
+    axs[1].set_title("volle Länge, $1{,}05\\cdot10^{11}$ Tokens (Punkt: best_model.pt)")
+    axs[0].set_xlim(0, 37)
+    axs[1].set_xlim(0, 125)
+    for a in axs:
+        a.set_ylim(0.84, 0.90)
+        a.set_xlabel("trainierte Tokens ($10^9$)")
+        gitter(a)
+        komma(a)
+    axs[0].set_ylabel("Validierungsverlust ohne Dropout")
+    axs[0].legend(frameon=False, loc="upper right")
+    fig.tight_layout(w_pad=1.0)
+    speichern(fig, out, "ff2b_umkehr")
 
 
 def abb_proxy_voll(e, out, R, V):
@@ -356,10 +391,11 @@ def abb_kontext(e, out):
         d = [res[L]["verlust"] - res[2048]["verlust"]] + [res[L]["verlust_je_historie"][g] - res[2048]["verlust_je_historie"][g] for g in gr]
         ax.bar(x + off, d, width=w - 0.05, color=col, label=f"Kontext {L}", zorder=3)
     ax.axhline(0, color=INK2, lw=0.7)
+    ax.axvline(0.5, color=INK2, lw=0.6, ls=":")
     ax.set_xticks(x)
     ax.set_xticklabels([f"{l}\n{de(c, 0)} %" for l, c in zip(lab, cnt)])
     ax.set_xlabel("eigene Patientenhistorie des Ziels in Tokens (Anteil der Zieltokens)")
-    ax.set_ylabel("Differenz zu Kontext 2048")
+    ax.set_ylabel("Verlustdifferenz zu Kontext 2048")
     gitter(ax)
     ax.grid(False, axis="x")
     komma(ax, "y")
@@ -375,7 +411,7 @@ KOPF = "% Erzeugt von auswertung/abbildungen.py, nicht von Hand ändern.\n\\prov
 def tab_suchraum(out):
     t = KOPF + r"""\begin{table}[htbp]
   \centering
-  \caption{Suchraum der Hyperparameter-Suche mit den Werten von ARES-Code und ARES-Paper. Fest bleiben Architektur (6 Schichten, 12 Köpfe, Breite 768), Kontextlänge 2048, Mikro-Batch 32, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}95$ und Gradient Clipping 1,0.}
+  \caption[Suchraum der Hyperparameter-Suche]{Suchraum der Hyperparameter-Suche mit den Werten von ARES-Code und ARES-Paper. Fest bleiben Architektur (6 Schichten, 12 Köpfe, Breite 768), Kontextlänge 2048, Mini-Batch 32, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}95$ und Gradient Clipping 1,0.}
   \label{tab:suchraum}
   \begin{tabular}{llll}
     \toprule
@@ -395,7 +431,7 @@ def tab_suchraum(out):
 
 def tab_ff2c(e, out):
     E = json.load(open(e / "cluster/auswertung/ff1_23994426_hpc_batch/ergebnis.json"))["endpunkte"]
-    namen = {"HM": "Mortalität", "IA": "ICU-Aufnahme", "PS": "Prolonged Stay", "CO": "Composite"}
+    namen = {"HM": "Mortalität", "IA": "Intensivaufnahme", "PS": r"Verl.\ Aufenthalt", "CO": "Kombiniert"}
     zeilen = []
     for k in ("HM", "IA", "PS", "CO"):
         b, c = E[k]["best"], E[k]["ff2c"]
@@ -406,7 +442,7 @@ def tab_ff2c(e, out):
     t = KOPF + r"""\begin{table}[htbp]
   \centering
   \small
-  \caption{Klinischer Vergleich der besten Konfiguration der Suche (t025, \texttt{best\_model.pt}) mit der Baseline auf denselben 10\,744 Fällen. Differenz t025 minus Baseline mit 95-\%-KI aus dem gepaarten Patienten-Bootstrap (Urteilsregel) und zusätzlich mit der Rollout-Streuung beider Läufe.}
+  \caption[Klinischer Vergleich t025 gegen Baseline]{Klinischer Vergleich der besten Konfiguration der Suche (t025, \texttt{best\_model.pt}) mit der Baseline auf denselben 10\,744 Fällen. Differenz t025 minus Baseline mit 95-\%-KI aus dem gepaarten Patienten-Bootstrap (Urteilsregel) und zusätzlich mit der Rollout-Streuung beider Läufe.}
   \label{tab:ff2c}
   \begin{tabular}{lccccc}
     \toprule
@@ -461,7 +497,7 @@ def tab_aufwand(e, out):
     zeilen = [f"    {n} & {k} & {de(v, 0)} & {de(100 * v / summe, 0)}\\,\\% \\\\" for n, v, k in teile]
     t = KOPF + r"""\begin{table}[htbp]
   \centering
-  \caption{Rechenaufwand auf A100-GPUs in GPU-Stunden (Laufzeit mal Zahl der zugeteilten GPUs, aus den Joblogs). Nicht enthalten sind Testläufe und Messungen (zusammen unter 10 GPU-Stunden) sowie CPU-Jobs (Extraktion, Tokenisierung, Auswertung). Das Seed-Training enthält rund 68 GPU-Stunden, die durch fremd belegte GPUs verloren gingen.}
+  \caption[Rechenaufwand in GPU-Stunden]{Rechenaufwand auf A100-GPUs in GPU-Stunden (Laufzeit mal Zahl der zugeteilten GPUs, aus den Joblogs). Nicht enthalten sind Testläufe und Messungen (zusammen unter 10 GPU-Stunden) sowie CPU-Jobs (Extraktion, Tokenisierung, Auswertung). Das Seed-Training enthält rund 68 GPU-Stunden, die durch fremd belegte GPUs verloren gingen.}
   \label{tab:aufwand}
   \begin{tabular}{lrrr}
     \toprule
@@ -483,27 +519,32 @@ def tab_aufwand(e, out):
 def tab_festlegungen(out):
     # Inhalt aus docs/festlegungen_ff1_ff2.md (Überschriften und erste Absätze). Commit-Hashes bitte aus
     # git log -- docs/festlegungen_ff1_ff2.md eintragen (Platzhalter rot).
+    # Commits aus: git log --format="%h %ad %s" --date=short -- docs/festlegungen_ff1_ff2.md (19.11.2026)
     z = [
-        ("12.10.", "Kriterium FF1 (Toleranz 0,02), Suchraum, Budget $B$, Verifikation", "Baseline-Kurve", "jeder Inferenz"),
-        ("13.10.", "Festes Viertel des Testsets", "Kostenmessung", "jeder AUROC"),
-        ("14.10.", "Umsetzung der Suche, Zielgröße ohne Dropout", "fehlendes \\texttt{model.eval()}", "Start der Suche"),
-        ("15.10.", "Kriterium A/C ersetzt die Toleranz", "Rückfrage des Betreuers", "jeder AUROC"),
-        ("21.10.", "Primärer Checkpoint \\texttt{best\\_model.pt}", "Beleg in \\texttt{figures.ipynb}", "jeder AUROC"),
-        ("21.10.", "Rechendetails der Auswertung", "offene Rechenschritte", "jeder AUROC"),
-        ("23.10.", "Auswahl und Vergleich der Verifikation", "Ende der Suche", "Verifikationsläufen"),
-        ("27.10.", "FF2 (c): t025 klinisch gegen Baseline", "Ergebnis der Verifikation", "Inferenz mit t025"),
-        ("28.10.", "Übertragung auf volle Länge (14 Konfigurationen)", "Ergebnis der Verifikation", "diesen Läufen"),
-        ("02.11.", "Kontextlänge 1024/4096 (vorgesehen seit 12.10.)", "Studie noch nicht gelaufen", "diesen Läufen"),
+        ("12.10.", "Kriterium FF1 (Toleranz 0,02), Suchraum, Budget $B$, Verifikation", "Baseline-Kurve", "jeder Inferenz", "70cf30b, fba1058 (12.10.)"),
+        ("13.10.", "Festes Viertel der Testmenge", "Kostenmessung", "jeder AUROC", "7b51cef (13.10.)"),
+        ("14.10.", "Umsetzung der Suche, Zielgröße ohne Dropout", "fehlendes \\texttt{model.eval()}", "Start der Suche", "eb333f7 (15.10.)"),
+        ("15.10.", "Kriterium A/B ersetzt die Toleranz", "Rückfrage des Betreuers", "jeder AUROC", "eb333f7 (15.10.)"),
+        ("21.10.", "Primärer Checkpoint \\texttt{best\\_\\allowbreak model.pt}", "Beleg in \\texttt{figures.ipynb}", "jeder AUROC", "54d91dc (21.10.)"),
+        ("21.10.", "Rechendetails der Auswertung", "offene Rechenschritte", "jeder AUROC", "ad1009e (21.10.)"),
+        ("23.10.", "Auswahl und Vergleich der Verifikation", "Ende der Suche", "Verifikationsläufen", "f981853 (23.10.)"),
+        ("27.10.", "FF2 (c): t025 klinisch gegen Baseline", "Ergebnis der Verifikation", "Inferenz mit t025", "3bbac76 (29.10.)"),
+        ("28.10.", "Übertragung auf volle Länge (14 Konfigurationen)", "Ergebnis der Verifikation", "diesen Läufen", "3bbac76 (29.10.)"),
+        ("02.11.", "Kontextlänge 1024/4096 (vorgesehen seit 12.10.)", "Studie noch nicht gelaufen", "diesen Läufen", "98b85a9 (02.11.)"),
     ]
-    zeilen = [f"    {d} & {i} & {a} & {v} & \\ph{{Commit}} \\\\" for d, i, a, v in z]
+    def commit(c):
+        h, dat = c.rsplit(" ", 1)
+        return ", ".join(f"\\texttt{{{x.strip()}}}" for x in h.split(",")) + f"\\newline {dat}"
+    zeilen = [f"    {d} & {i} & {a} & {v} & {commit(c)} \\\\" for d, i, a, v, c in z]
     t = KOPF + r"""\begin{table}[htbp]
   \centering
   \footnotesize
-  \caption{Vorabfestlegungen und Ergänzungen (\texttt{docs/festlegungen\_ff1\_ff2.md}), jeweils als Commit vor den betroffenen Läufen oder Auswertungen. Die Ergänzungen vom 27.10.\ und 28.10.\ wurden durch ein Ergebnis angeregt.}
+  \caption[Vorabfestlegungen und Ergänzungen]{Vorabfestlegungen und Ergänzungen (\texttt{docs/festlegungen\_ff1\_ff2.md}), jeweils als Commit vor den betroffenen Läufen oder Auswertungen. Die Ergänzung vom 28.10.\ wurde durch ein Ergebnis angeregt; die vom 27.10.\ trifft die Wahl des Modells für FF2~(c), die laut Ergänzung vom 23.10.\ nach der Verifikation vorgesehen war. Maßgeblich ist das Datum des Commits; alle Commits liegen vor den betroffenen Läufen bzw.\ Auswertungen.}
   \label{tab:festlegungen}
-  \begin{tabularx}{\textwidth}{l>{\raggedright\arraybackslash}Xllr}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{0.2\textwidth}>{\raggedright\arraybackslash}p{0.15\textwidth}>{\raggedright\arraybackslash}p{0.14\textwidth}@{}}
     \toprule
-    Datum & Inhalt & Anlass & festgelegt vor & Commit \\
+    Datum & Inhalt & Anlass & festgelegt vor & Commit, Datum \\
     \midrule
 """ + "\n".join(zeilen) + r"""
     \bottomrule
@@ -512,6 +553,65 @@ def tab_festlegungen(out):
 """
     (Path(out) / "tab_festlegungen.tex").write_text(t)
     print("Tabelle tab_festlegungen")
+
+
+def tab_mimic(out):
+    # Tabellen laut scripts/meds/mimic/configs/event_configs-ed.yaml (ethos-ares 2d54383), geprüft 01.10.2026
+    t = KOPF + r"""\begin{table}[htbp]
+  \centering
+  \caption[Verwendete Tabellen aus MIMIC-IV und MIMIC-IV-ED]{Von der Extraktion gelesene Tabellen aus MIMIC-IV~2.2 und MIMIC-IV-ED~2.2 (Konfiguration \texttt{event\_configs-ed.yaml} des ARES-Repositorys); dazu die Wörterbücher \texttt{d\_icd\_diagnoses} und \texttt{d\_icd\_procedures}.}
+  \label{tab:mimic-tabellen}
+  \begin{tabular}{ll}
+    \toprule
+    Modul & Tabellen \\
+    \midrule
+    \texttt{hosp} & \texttt{admissions}, \texttt{diagnoses\_icd}, \texttt{drgcodes}, \texttt{emar}, \texttt{hcpcsevents}, \\
+     & \texttt{labevents}, \texttt{omr}, \texttt{patients}, \texttt{procedures\_icd}, \texttt{transfers} \\
+    \texttt{ed} & \texttt{diagnosis}, \texttt{edstays}, \texttt{pyxis}, \texttt{triage}, \texttt{vitalsign} \\
+    \texttt{icu} & \texttt{icustays} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+"""
+    (Path(out) / "tab_mimic_tabellen.tex").write_text(t)
+    print("Tabelle tab_mimic_tabellen")
+
+
+def tab_voll(out, R, V):
+    """Anhang: die 14 Läufe in voller Länge mit Hyperparametern, Proxy-Werten und Zielgröße."""
+    art = {"t081": "Code", "t084": "Paper", "t025": "Verif.", "t027": "Verif."}
+
+    def hoch(x):
+        m, ex = f"{float(x):.1e}".split("e")
+        return f"${m.replace('.', '{,}')}\\cdot10^{{{int(ex)}}}$"
+
+    zeilen = []
+    for k in sorted(V, key=lambda k: V[k]["ziel"]):
+        r, d = R[k], V[k]
+        o = d["ohne"]
+        ende = o[max(o)]
+        b3 = de(float(r["val_rung3"]), 4) if r.get("val_rung3") else "--"
+        tok = d["best"] * d["tps"] / 1e9
+        zeilen.append(f"    {k} & {art.get(k, 'zufällig')} & {hoch(r['lr'])} & {hoch(r['weight_decay'])} & "
+                      f"{de(float(r['dropout']), 2)} & $2^{{{int(np.log2(d['tps']))}}}$ & "
+                      f"{de(float(r['val_rung0']), 4)} & {b3} & {de(tok, 1)} & {de(d['ziel'], 4)} & {de(ende, 4)} \\\\")
+    t = KOPF + r"""\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption[Konfigurationen in voller Trainingslänge]{Die 14 Konfigurationen in voller Trainingslänge ($1{,}05\cdot10^{11}$ Tokens), sortiert nach der Zielgröße. Art: Code- und Paper-Konfiguration, die beiden Verifikationsläufe und die zehn zufällig gezogenen. Verlust ohne Dropout in Stufe~0 und bei $B$ der Suche, Lage von \texttt{best\_model.pt} in Mrd.\ Tokens, Zielgröße (Verlust ohne Dropout von \texttt{best\_model.pt}) und Verlust am Ende des Trainings. Bei der Paper-Konfiguration ist die Lernrate konstant.}
+  \label{tab:voll}
+  \begin{tabular}{llllllllrll}
+    \toprule
+    & Art & Lernrate & Weight Decay & Dropout & Tok./Schritt & Stufe~0 & $B$ & best & Ziel & Ende \\
+    \midrule
+""" + "\n".join(zeilen) + r"""
+    \bottomrule
+  \end{tabular}
+\end{table}
+"""
+    (Path(out) / "tab_voll.tex").write_text(t)
+    print("Tabelle tab_voll")
 
 
 def main():
@@ -531,6 +631,7 @@ def main():
     abb_baseline(e, a.fig)
     abb_hpo_kurven(e, a.fig)
     abb_hpo_stufe0(e, a.fig)
+    abb_umkehr(e, a.fig, V)
     abb_proxy_voll(e, a.fig, R, V)
     abb_voll_kurven(e, a.fig, V)
     abb_ff2a(e, a.fig, R, V)
@@ -539,6 +640,8 @@ def main():
     tab_ff2c(e, a.tab)
     tab_aufwand(e, a.tab)
     tab_festlegungen(a.tab)
+    tab_mimic(a.tab)
+    tab_voll(a.tab, R, V)
 
 
 if __name__ == "__main__":
