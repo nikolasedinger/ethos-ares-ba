@@ -1,3 +1,70 @@
+# ETHOS-ARES: Reproduktion und Hyperparameter-Suche (Bachelorarbeit)
+
+> **English:** Code accompanying the bachelor's thesis *Reproduction and Systematic Hyperparameter
+> Optimization of the ETHOS Transformer for Clinical Patient Data* (Heinrich Heine University
+> Düsseldorf, 2026). This is a fork of [ipolharvard/ethos-ares](https://github.com/ipolharvard/ethos-ares);
+> the original README follows further below.
+
+Dieses Repository enthält den Code zur Bachelorarbeit *Reproduktion und systematische
+Hyperparameter-Optimierung des ETHOS-Transformers auf klinischen Patientendaten* (Nikolas Edinger,
+Heinrich-Heine-Universität Düsseldorf, 2026; Erstgutachten Prof. Dr.-Ing. Johannes Stegmaier,
+Zweitgutachten Prof. Dr. Dr. Christian Jung). Es ist ein Fork von
+[ETHOS-ARES](https://github.com/ipolharvard/ethos-ares) (Renc et al., GigaScience 2025). Übernommen
+ist der Stand von Commit `2d54383`, hier als Tag `ares-2d54383` markiert.
+
+## Was hinzukommt
+
+| Ordner | Inhalt |
+|---|---|
+| `docs/festlegungen_ff1_ff2.md` | Vorabfestlegungen zu Reproduktionskriterium, Suche und Auswertung, datiert und jeweils vor den betroffenen Läufen committet |
+| `hpo/` | Hyperparameter-Suche: eigene Umsetzung von ASHA über eine gemeinsame Zustandsdatei (`asha.py`), Suchraum und Budgets (`study.py`), Worker für GPU-Jobs (`worker.py`), Auswahl der Läufe in voller Länge (`voll_auswahl.py`) |
+| `auswertung/` | Reproduktionskriterium FF1 (`ff1.py`), Validierungsverlust ohne Dropout (`val_ohne_dropout.py`), Vergleich der Kontextlängen (`kontext_eval.py`), Abbildungen und Tabellen der Arbeit aus den Aggregaten (`abbildungen.py`) |
+| `hpc/` | Jobskripte für den Cluster HILBERT der HHU (PBS Pro), Deploy-Skript und Konfigurationen der Läufe in voller Länge, Übersicht in `hpc/README.md` |
+| `hpo/tests/`, `auswertung/tests/` | Tests auf synthetischen Daten, ohne GPU und ohne MIMIC |
+
+In den Festlegungen und Skripten heißt das zweite Reproduktionskriterium noch Kriterium C, in der
+Arbeit Kriterium B.
+
+## Änderungen am ARES-Code
+
+Geändert sind nur `src/ethos/train/run_training.py`, `src/ethos/configs/training.yaml` und
+`.gitignore`. Das Training hat vier zusätzliche Optionen: `seed`, `data_seed`, `resume_skip_data`
+(Datenreihenfolge nach einer Unterbrechung fortsetzen) und `eval_mode_loss` (Validierungsverlust
+zusätzlich ohne Dropout). Mit den Voreinstellungen ist das Training bitweise identisch mit dem
+Original, geprüft mit den Tests in `hpo/tests/`. Alles andere ist unverändert, auch Tokenisierung,
+Inferenz und Notebooks.
+
+## Jobskripte
+
+| Schritt | Skript in `hpc/pbs/` |
+|---|---|
+| MEDS-Extraktion und Tokenisierung | `meds_full.pbs`, `tokenize_full.pbs` |
+| Baseline und Wiederholungen mit anderem Seed | `train_baseline.pbs`, `train_seed.pbs` |
+| Inferenz und Auswertung FF1 | `infer.pbs`, `auswertung.pbs` |
+| Hyperparameter-Suche | `hpo_worker.pbs` |
+| Läufe in voller Länge | `train_verif.pbs`, `train_voll.pbs`, `val_ohne_dropout.pbs` |
+| Kontextlänge | `kontext_eval.pbs` |
+
+Die übrigen Skripte (`*_demo.pbs`, `throughput_demo*.pbs`, `gputest_*.pbs`, `apptainer_smoke.pbs`,
+`vault_batch_test.pbs`) sind Tests und Messungen aus der Einrichtung auf dem Cluster.
+
+## Daten
+
+Das Repository enthält keine MIMIC-Daten, Modelle oder Ergebnisse je Patient aus dieser Arbeit. Die
+Hilfstabelle `src/ethos/tokenize/maps/mimic-iv_derived.csv.gz` stammt unverändert aus ETHOS-ARES.
+Für einen Nachbau ist ein eigener Zugang zu MIMIC-IV 2.2 und MIMIC-IV-ED 2.2 über
+[PhysioNet](https://physionet.org) nötig. Die Jobskripte sind auf HILBERT zugeschnitten: Die Daten
+liegen dort in mit gocryptfs verschlüsselten Containern, die nur innerhalb eines Jobs eingehängt
+werden.
+
+## Lizenz
+
+MIT, wie ETHOS-ARES (siehe `LICENSE`).
+
+---
+
+*Ab hier folgt unverändert das README von ETHOS-ARES.*
+
 > [!NOTE]
 > All data files in the `src/ethos/tokenize/maps` directory are under the CC0 public domain waiver.
 
